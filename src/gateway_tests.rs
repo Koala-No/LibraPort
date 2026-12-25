@@ -100,3 +100,190 @@ async fn chaos_protocols() -> Result<()> {
     assert_eq!(last["response"]["output"][0]["arguments"], "{\"n\":1}");
     Ok(())
 }
+
+#[test]
+fn v03_budget() -> Result<()> {
+    let db = Vault::open(Path::new(":memory:"))?;
+    let key = db.issue(&json!({"daily":0.0085,"quota":5}))?;
+    let channel: crate::transport::Channel = serde_json::from_value(
+        json!({"price":1,"output_price":2,"cached_input_price":0.25,"reasoning_price":4}),
+    )?;
+    let reserve = || {
+        db.reserve_request(
+            field(&key, "key"),
+            &json!({"model":"mock","max_tokens":1000}),
+            crate::vault::id()?,
+            "/v1/messages",
+            std::slice::from_ref(&channel),
+        )
+    };
+    let (first, second) = std::thread::scope(|scope| {
+        let first = scope.spawn(reserve);
+        let second = reserve();
+        (first.join().unwrap(), second)
+    });
+    let mut first = first?;
+    let second = second?;
+    assert!(reserve().is_err());
+    {
+        let mut stats = first.stats.lock().unwrap();
+        stats.rates = channel.rates();
+        stats.usage = json!({"prompt_tokens":100,"completion_tokens":50,"prompt_tokens_details":{"cached_tokens":40},"completion_tokens_details":{"reasoning_tokens":10}});
+        stats.status = 200;
+    }
+    first.finished = true;
+    drop(first);
+    let rows = db.rows("SELECT details FROM ledger WHERE details->>'status'=200")?;
+    assert_eq!(rows[0]["billing"]["tokens"], json!([60, 40, 40, 10]));
+    assert!((rows[0]["cost"].as_f64().context("cost")? - 0.00019).abs() < 1e-12);
+    let third = reserve()?;
+    drop((second, third));
+    assert!(
+        db.rows("SELECT details FROM ledger WHERE details->>'reserved' IS NOT NULL")?
+            .is_empty()
+    );
+    let old: crate::transport::Channel = serde_json::from_value(json!({"price":2}))?;
+    assert_eq!(
+        crate::vault::breakdown(&json!({"total_tokens":500000}), old.rates())["total"],
+        1.
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn v03_trace_schema_and_repair() -> Result<()> {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    let upstream = serve(Router::new().route(
+        "/chat/completions",
+        post(move |Json(body): Json<V>| {
+            let index = count.fetch_add(1, Ordering::Relaxed);
+            async move {
+                let answer = if index == 0 {
+                    "broken"
+                } else {
+                    assert!(field(&body["messages"][0], "content").contains("Repair only"));
+                    "Result: ```json\n{\"answer\":\"ok\"}\n```"
+                };
+                format!(
+                    "data: {}\n\ndata: [DONE]\n\n",
+                    json!({"choices":[{"delta":{"content":answer}}]})
+                )
+            }
+        }),
+    ))
+    .await?;
+    let hub = Hub::new(Vault::open(Path::new(":memory:"))?)?;
+    hub.db.save(&crate::transport::Channel {
+        name: "local".into(),
+        kind: "openai".into(),
+        url: upstream,
+        model: "mock".into(),
+        key: "dummy".into(),
+        ..Default::default()
+    })?;
+    hub.db.tx(|tx| {
+        tx.execute("INSERT INTO bindings VALUES('Judge','[\"local\"]')", [])?;
+        Ok(())
+    })?;
+    let client = hub.http.clone();
+    let base = serve(ingress::router(hub.clone())).await?;
+    let key = hub.db.issue(&json!({}))?;
+    let response = client
+        .get(format!("{base}/v1/models"))
+        .bearer_auth(field(&key, "key"))
+        .send()
+        .await?
+        .error_for_status()?;
+    let id = response.headers()["x-libraport-request-id"]
+        .to_str()?
+        .to_owned();
+    let rejected = client.get(format!("{base}/v1/models")).send().await?;
+    assert_eq!(rejected.status(), 401);
+    assert_ne!(rejected.headers()["x-libraport-request-id"], id);
+    let rpc = |method: &str, params: V| {
+        client
+            .post(format!("{base}/mcp"))
+            .json(&json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}))
+    };
+    let list: V = rpc("tools/list", json!({})).send().await?.json().await?;
+    let tools = list["result"]["tools"].as_array().context("tools")?;
+    assert_eq!(tools.len(), 7);
+    for tool in tools {
+        let schema = &tool["inputSchema"];
+        let (size, required) = match field(tool, "name") {
+            "thread_read" => (1, json!(["thread"])),
+            "thread_post" => {
+                assert_eq!(schema["allOf"].as_array().unwrap().len(), 3);
+                (6, json!(["thread"]))
+            }
+            "dispatch_task" => (7, json!(["text"])),
+            "consult_specialist" => (2, json!(["thread", "text"])),
+            "thread_list" | "lease_status" | "pending_consultations" => (0, json!([])),
+            _ => panic!("unexpected tool"),
+        };
+        let fields = schema["properties"].as_object().unwrap();
+        assert_eq!(fields.len(), size);
+        assert!(
+            fields
+                .values()
+                .all(|v| v["type"].is_string() && v["description"].is_string())
+        );
+        assert_eq!(schema["required"], required);
+        assert_eq!(schema["additionalProperties"], false);
+    }
+    let result: V = rpc(
+        "tools/call",
+        json!({"name":"dispatch_task","arguments":{"text":"hello"}}),
+    )
+    .send()
+    .await?
+    .json()
+    .await?;
+    assert_eq!(result["result"]["isError"], false);
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !hub
+            .rooms()
+            .unwrap()
+            .values()
+            .any(|room| room.state == "Done")
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+    assert!(
+        hub.db
+            .rows("SELECT details FROM ledger WHERE details->>'status'=200")?
+            .iter()
+            .any(|v| v["request_id"] == id)
+    );
+    let metrics = format!("{base}/metrics");
+    assert_eq!(
+        client
+            .get(&metrics)
+            .header("origin", "https://invalid.example")
+            .send()
+            .await?
+            .status(),
+        403
+    );
+    let text = client
+        .get(metrics)
+        .send()
+        .await?
+        .error_for_status()?
+        .text()
+        .await?;
+    assert!(
+        text.contains("endpoint=\"/v1/models\",status=\"200\"")
+            && text.contains("libraport_circuit_state")
+            && text.contains("libraport_active_sse 0")
+    );
+    Ok(())
+}

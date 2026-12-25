@@ -33,6 +33,18 @@ async fn line(dir: &Path, args: &[&str]) -> Result<String> {
 
 pub async fn create(h: &Hub, id: &str, workspace: &Path) -> Result<PathBuf> {
     let root = std::fs::canonicalize(line(workspace, &["rev-parse", "--show-toplevel"]).await?)?;
+    if line(&root, &["status", "--porcelain", "-unormal"])
+        .await
+        .is_ok_and(|status| !status.is_empty())
+    {
+        h.record(
+            id,
+            "Git",
+            "notice",
+            "隔离工作树从 HEAD 开始，主工作区未提交的改动保留在原处。",
+        )
+        .await?;
+    }
     let base = line(&root, &["rev-parse", "--verify", "HEAD"]).await?;
     let tree = path(h, id)?;
     let parent = tree.parent().context("worktrees")?;
@@ -41,13 +53,19 @@ pub async fn create(h: &Hub, id: &str, workspace: &Path) -> Result<PathBuf> {
         parent.canonicalize()? == parent && !tree.try_exists()?,
         "invalid worktree path"
     );
-    h.db.tx(|db| {
-        db.execute(
-            "INSERT INTO worktrees VALUES(?,?,?)",
-            [id, text(&root)?, &base],
-        )?;
-        Ok(())
-    })?;
+    let thread = id.to_owned();
+    let saved_root = text(&root)?.to_owned();
+    let saved_base = base.clone();
+    h.db.run(move |vault| {
+        vault.tx(|db| {
+            db.execute(
+                "INSERT INTO worktrees VALUES(?,?,?)",
+                [thread, saved_root, saved_base],
+            )?;
+            Ok(())
+        })
+    })
+    .await?;
     git(
         &root,
         &["worktree", "add", "--detach", text(&tree)?, &base],
@@ -58,14 +76,18 @@ pub async fn create(h: &Hub, id: &str, workspace: &Path) -> Result<PathBuf> {
     ensure!(cwd.starts_with(&tree), "workspace outside worktree");
     Ok(cwd)
 }
-fn entry(h: &Hub, id: &str) -> Result<(PathBuf, String)> {
-    h.db.tx(|db| {
-        Ok(db.query_row(
-            "SELECT root,base FROM worktrees WHERE thread=?",
-            [id],
-            |row| Ok((PathBuf::from(row.get::<_, String>(0)?), row.get(1)?)),
-        )?)
+async fn entry(h: &Hub, id: &str) -> Result<(PathBuf, String)> {
+    let id = id.to_owned();
+    h.db.run(move |v| {
+        v.tx(|db| {
+            Ok(db.query_row(
+                "SELECT root,base FROM worktrees WHERE thread=?",
+                [id],
+                |row| Ok((PathBuf::from(row.get::<_, String>(0)?), row.get(1)?)),
+            )?)
+        })
     })
+    .await
 }
 async fn patch(tree: &Path, base: &str) -> Result<Vec<u8>> {
     // Intent-to-add includes new files without staging their contents in the main index.
@@ -93,28 +115,32 @@ async fn patch(tree: &Path, base: &str) -> Result<Vec<u8>> {
     .await
 }
 pub async fn snapshot(h: &Hub, id: &str) -> Result<()> {
-    let (_, base) = entry(h, id)?;
+    let (_, base) = entry(h, id).await?;
     let tree = path(h, id)?;
     let status = line(&tree, &["status", "--porcelain", "-uall"]).await?;
     let bytes = patch(&tree, &base).await?;
     let preview = String::from_utf8_lossy(&bytes);
     let data = json!({"status":clip(&status,8192).lines().collect::<Vec<_>>(),"diff":clip(&preview,65536),"truncated":bytes.len()>65536||status.len()>8192});
-    h.emit(id, "Git", "diff", &data.to_string())?;
+    h.record(id, "Git", "diff", &data.to_string()).await?;
     h.rooms()?.get_mut(id).context("thread")?.patch = Some(crate::vault::digest(&bytes));
     Ok(())
 }
 pub async fn remove(h: &Hub, id: &str) -> Result<()> {
-    let (root, _) = entry(h, id)?;
+    let (root, _) = entry(h, id).await?;
     let tree = path(h, id)?;
     if tree.try_exists()? {
         ensure!(tree.canonicalize()? == tree, "invalid worktree");
         git(&root, &["worktree", "remove", "--force", text(&tree)?], &[]).await?;
     }
     git(&root, &["worktree", "prune"], &[]).await?;
-    h.db.tx(|db| {
-        db.execute("DELETE FROM worktrees WHERE thread=?", [id])?;
-        Ok(())
-    })?;
+    let thread = id.to_owned();
+    h.db.run(move |v| {
+        v.tx(|db| {
+            db.execute("DELETE FROM worktrees WHERE thread=?", [thread])?;
+            Ok(())
+        })
+    })
+    .await?;
     if let Some(r) = h.rooms()?.get_mut(id) {
         r.isolated = false;
         r.patch = None;
@@ -123,7 +149,8 @@ pub async fn remove(h: &Hub, id: &str) -> Result<()> {
 }
 pub async fn recover(h: &Hub) -> Result<()> {
     for row in
-        h.db.rows("SELECT json_object('id',thread) FROM worktrees")?
+        h.db.run(|db| db.rows("SELECT json_object('id',thread) FROM worktrees"))
+            .await?
     {
         if remove(h, field(&row, "id")).await.is_err() {
             eprintln!("Managed worktree cleanup pending")
@@ -133,7 +160,7 @@ pub async fn recover(h: &Hub) -> Result<()> {
 }
 async fn finish(h: &Hub, id: &str, apply: bool, expected: Option<String>) -> Result<()> {
     if apply {
-        let (root, base) = entry(h, id)?;
+        let (root, base) = entry(h, id).await?;
         let tree = path(h, id)?;
         ensure!(tree.canonicalize()? == tree, "invalid worktree");
         let bytes = patch(&tree, &base).await?;
@@ -141,7 +168,7 @@ async fn finish(h: &Hub, id: &str, apply: bool, expected: Option<String>) -> Res
             Some(crate::vault::digest(&bytes)) == expected && !bytes.is_empty(),
             "patch changed or empty"
         );
-        h.db.lease(text(&root)?, id, "Git")?;
+        h.db.acquire(text(&root)?, id, "Git").await?;
         let result = async {
             git(
                 &root,
@@ -152,14 +179,14 @@ async fn finish(h: &Hub, id: &str, apply: bool, expected: Option<String>) -> Res
             git(&root, &["apply", "--whitespace=nowarn", "-"], &bytes).await
         }
         .await;
-        h.db.release(id)?;
+        h.db.relinquish(id).await?;
         result?;
         h.rooms()?.get_mut(id).context("thread")?.patch = None;
-        h.emit(id, "Git", "applied", "补丁已应用")?;
+        h.record(id, "Git", "applied", "补丁已应用").await?;
     }
     remove(h, id).await?;
     if !apply {
-        h.emit(id, "Git", "discarded", "已移除隔离工作树")?;
+        h.record(id, "Git", "discarded", "已移除隔离工作树").await?;
     }
     Ok(())
 }

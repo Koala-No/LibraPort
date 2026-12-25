@@ -29,7 +29,7 @@ fn local(headers: &HeaderMap) -> bool {
             .get("origin")
             .is_none_or(|o| o == format!("http://{host}").as_str())
 }
-fn authorized(headers: &HeaderMap) -> bool {
+pub(crate) fn authorized(headers: &HeaderMap) -> bool {
     local(headers)
         && match std::env::var("LIBRAPORT_ADMIN_TOKEN") {
             Ok(token) => !token.is_empty() && bearer(headers) == token,
@@ -59,32 +59,43 @@ async fn completion(
 ) -> Result<Response, Code> {
     gateway(h, headers, uri, body).await
 }
-async fn gateway(
+enum Prepared {
+    Models(Response),
+    Call(crate::vault::Ticket, Vec<Channel>, V),
+}
+fn prepare(
     h: Hub,
     headers: HeaderMap,
     uri: axum::http::Uri,
     body: V,
-) -> Result<Response, Code> {
-    if uri.path() != "/v1/models" && !body["model"].is_string() {
-        return Err(Code::BAD_REQUEST);
-    }
-    let mut ticket =
-        h.db.reserve(
+    request: String,
+) -> Result<Prepared, Code> {
+    let mut all = h.db.channels().map_err(|_| Code::INTERNAL_SERVER_ERROR)?;
+    all.retain(Channel::api);
+    let aliases = h
+        .db
+        .rows("SELECT json_object('name',substr(role,7)) FROM bindings WHERE role LIKE 'alias:%'")
+        .map_err(|_| Code::INTERNAL_SERVER_ERROR)?;
+    let endpoint = uri.path();
+    let reserve = |channels: &[Channel]| {
+        h.db.reserve_request(
             headers
                 .get("x-api-key")
                 .and_then(|s| s.to_str().ok())
                 .unwrap_or_else(|| bearer(&headers)),
             &body,
+            request,
+            endpoint,
+            channels,
         )
         .map_err(|e| match e.to_string().as_str() {
             "model denied" => Code::FORBIDDEN,
             "rate or budget" => Code::TOO_MANY_REQUESTS,
             _ => Code::UNAUTHORIZED,
-        })?;
-    let mut all = h.db.channels().map_err(|_| Code::INTERNAL_SERVER_ERROR)?;
-    all.retain(Channel::api);
-    let aliases=h.db.rows("SELECT json_object('name',substr(role,7),'chain',json(chain)) FROM bindings WHERE role LIKE 'alias:%'").map_err(|_| Code::INTERNAL_SERVER_ERROR)?;
+        })
+    };
     if uri.path() == "/v1/models" {
+        let mut ticket = reserve(&[])?;
         let mut names = vec!["libraport/judge".to_owned(), "libraport/auto".into()];
         names.extend(
             ROLES
@@ -102,7 +113,7 @@ async fn gateway(
         if let Ok(mut stats) = ticket.stats.lock() {
             stats.status = 200;
         }
-        return Ok(Json(json!({"object":"list","data":names.into_iter().map(|id|json!({"id":id,"object":"model","owned_by":"libraport"})).collect::<Vec<_>>()})).into_response());
+        return Ok(Prepared::Models(Json(json!({"object":"list","data":names.into_iter().map(|id|json!({"id":id,"object":"model","owned_by":"libraport"})).collect::<Vec<_>>()})).into_response()));
     }
     let model = body["model"].as_str().ok_or(Code::BAD_REQUEST)?;
     let channels = match model {
@@ -134,6 +145,34 @@ async fn gateway(
             })
             .collect(),
     };
+    let ticket = reserve(&channels)?;
+    Ok::<_, Code>(Prepared::Call(ticket, channels, body))
+}
+async fn gateway(
+    h: Hub,
+    headers: HeaderMap,
+    uri: axum::http::Uri,
+    body: V,
+) -> Result<Response, Code> {
+    if uri.path() != "/v1/models" && !body["model"].is_string() {
+        return Err(Code::BAD_REQUEST);
+    }
+    let request = headers
+        .get("x-libraport-request-id")
+        .ok_or(Code::INTERNAL_SERVER_ERROR)?
+        .to_str()
+        .map_err(|_| Code::INTERNAL_SERVER_ERROR)?
+        .to_owned();
+    let gateway_hub = h.clone();
+    let target = uri.clone();
+    let ready =
+        tokio::task::spawn_blocking(move || prepare(gateway_hub, headers, target, body, request))
+            .await
+            .map_err(|_| Code::INTERNAL_SERVER_ERROR)??;
+    let (mut ticket, channels, body) = match ready {
+        Prepared::Models(response) => return Ok(response),
+        Prepared::Call(t, c, b) => (t, c, b),
+    };
     let embedding = uri.path().ends_with("embeddings");
     let stream = !embedding && body["stream"] == true;
     ticket.input_bytes = body.to_string().len();
@@ -147,8 +186,15 @@ async fn gateway(
         .pool
         .start(&h.http, channels, body, protocol, ticket.stats.clone())
         .await
-        .map_err(|s| Code::from_u16(s).unwrap_or(Code::BAD_GATEWAY))?;
+        .map_err(|s| {
+            if let Ok(mut m) = ticket.stats.lock() {
+                m.status = s;
+            }
+            Code::from_u16(s).unwrap_or(Code::BAD_GATEWAY)
+        })?;
+    let active = stream.then(|| crate::metrics::Active::new(h.active.clone()));
     let data = async_stream::stream! {
+        let _active=active;
         while let Some(frame)=upstream.next().await {
             match frame {
                 Ok(s)=>{
@@ -187,7 +233,7 @@ pub async fn readiness(h: &Hub) -> Result<V> {
         let path = host::probe(tool, "").await.ok();
         results.push(json!({"name":tool,"ok":path.is_some(),"path":path}));
     }
-    for mut c in h.db.channels()? {
+    for mut c in h.db.run(crate::vault::Vault::channels).await? {
         let ok = probe(h, &mut c).await.is_ok();
         results.push(json!({"name":c.name,"ok":ok}));
     }
@@ -224,51 +270,113 @@ async fn operation(h: &Hub, op: &str, v: V) -> Result<V> {
     let db = &h.db;
     let id = field(&v, "id");
     match op {
-        "state"=>return Ok(json!({
-            "channels":db.rows("SELECT config FROM channels ORDER BY rowid")?,
+        "probe" => return readiness(h).await,
+        "save" => {
+            let mut c: Channel = serde_json::from_value(v)?;
+            c.models.clear();
+            if let Some(old) = db
+                .run(crate::vault::Vault::channels)
+                .await?
+                .into_iter()
+                .find(|x| x.name == c.name)
+            {
+                ensure!(c.kind == old.kind, "use new name");
+                if c.api() && c.key.is_empty() && old.url == c.url {
+                    c.key = old.key;
+                }
+            }
+            probe(h, &mut c).await?;
+            db.run(move |db| db.save(&c)).await?;
+        }
+        "bind" | "alias" => {
+            let alias = format!("alias:{id}");
+            let role = if op == "alias" {
+                ensure!(
+                    !id.is_empty()
+                        && id.len() <= 120
+                        && !id.starts_with("libraport/")
+                        && id
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"._-/".contains(&b)),
+                    "alias"
+                );
+                alias.as_str()
+            } else {
+                let r = field(&v, "role");
+                ensure!(ROLES.contains(&r), "role");
+                r
+            };
+            let names: Vec<String> = serde_json::from_value(v["chain"].clone())?;
+            ensure!(!names.is_empty() && names.len() <= 16, "chain");
+            let mut all = db.run(crate::vault::Vault::channels).await?;
+            for name in &names {
+                let c = all
+                    .iter_mut()
+                    .find(|c| c.name == *name)
+                    .context("channel")?;
+                ensure!(
+                    (role != "Judge" && op != "alias") || c.api(),
+                    "Judge requires API"
+                );
+                probe(h, c).await?;
+            }
+            let role = role.to_owned();
+            db.run(move |db| {
+                db.tx(|tx| {
+                    for name in names {
+                        let present: bool = tx.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM channels WHERE name=?)",
+                            [name],
+                            |r| r.get(0),
+                        )?;
+                        ensure!(present, "channel removed");
+                    }
+                    tx.execute(
+                        "INSERT OR REPLACE INTO bindings VALUES(?,?)",
+                        [&role, &v["chain"].to_string()],
+                    )?;
+                    Ok(())
+                })
+            })
+            .await?;
+        }
+        "apply" | "discard" => {
+            return crate::worktree::resolve(h.clone(), id.into(), op == "apply").await;
+        }
+        _ => {
+            let h = h.clone();
+            let op = op.to_owned();
+            return tokio::task::spawn_blocking(move || local_operation(&h, &op, v)).await?;
+        }
+    }
+    Ok(json!({"ok":true}))
+}
+fn local_operation(h: &Hub, op: &str, v: V) -> Result<V> {
+    let id = field(&v, "id");
+    let db = &h.db;
+    match op{
+        "unalias"=>db.tx(|tx|{tx.execute("DELETE FROM bindings WHERE role=?",[format!("alias:{id}")])?;Ok(())})?,
+        "state"=>{
+            let channels=db.rows("SELECT config FROM channels ORDER BY rowid")?;
+            let mut health=h.pool.health();
+            for channel in &channels {
+                let name=field(channel,"name");
+                if health[name].is_null(){health[name]=json!({"state":"healthy","ttft_ms":null,"seconds":0});}
+            }
+            let cooldowns=channels.iter().map(|c|{
+                let name=field(c,"name");
+                (name.to_owned(),health[name]["seconds"].clone())
+            }).collect::<serde_json::Map<_,_>>();
+            return Ok(json!({
+            "channels":channels,"cooldowns":cooldowns,
             "roles":db.rows("SELECT json_object('role',role,'chain',json(chain)) FROM bindings WHERE role NOT LIKE 'alias:%'")?,
             "aliases":db.rows("SELECT json_object('name',substr(role,7),'chain',json(chain)) FROM bindings WHERE role LIKE 'alias:%'")?,
             "samples":db.rows("SELECT json_object('id',rowid,'keyid',keyid,'expires',expires,'ttl',expires-unixepoch(),'prompt',substr(prompt,1,16384),'truncated',length(prompt)>16384) FROM samples WHERE expires>unixepoch() ORDER BY rowid DESC LIMIT 50")?,
             "keys":db.rows("SELECT json_object('id',id,'remaining',remaining,'expires',expires,'consumer',coalesce(consumer,'local'),'models',json(coalesce(models,'[]')),'rpm',rpm,'daily',daily) FROM keys LEFT JOIN policies ON keyid=id")?,
-            "cooldowns":h.pool.cooldowns(),"threads":h.list()?,"leases":leases(h)?,
-            "ledger":db.rows("SELECT json_set(details,'$.started',started) FROM billing ORDER BY seq DESC LIMIT 50")?,
+            "health":health,"threads":h.list()?,"leases":leases(h)?,
+            "ledger":db.rows("SELECT json_set(details,'$.started',started,'$.request_id',id) FROM billing ORDER BY seq DESC LIMIT 50")?,
             "binary":std::env::current_exe()?,"workspace":std::env::current_dir()?
-        })),
-        "probe"=>return readiness(h).await,
-        "save"=>{
-            let mut c:Channel=serde_json::from_value(v)?;
-            c.models.clear();
-            if let Some(old)=db.channels()?.into_iter().find(|x|x.name==c.name){
-                ensure!(c.kind==old.kind,"use new name");
-                if c.api()&&c.key.is_empty()&&old.url==c.url{c.key=old.key;}
-            }
-            probe(h,&mut c).await?;
-            db.save(&c)?;
-        }
-        "unalias"=>db.tx(|tx|{tx.execute("DELETE FROM bindings WHERE role=?",[format!("alias:{id}")])?;Ok(())})?,
-        "bind"|"alias"=>{
-            let alias=format!("alias:{id}");
-            let role=if op=="alias" {
-                ensure!(!id.is_empty()&&id.len()<=120&&!id.starts_with("libraport/")&&id.bytes().all(|b|b.is_ascii_alphanumeric()||b"._-/".contains(&b)),"alias");
-                alias.as_str()
-            }else{let r=field(&v,"role");ensure!(ROLES.contains(&r),"role");r};
-            let names:Vec<String>=serde_json::from_value(v["chain"].clone())?;
-            ensure!(!names.is_empty()&&names.len()<=16,"chain");
-            let mut all=db.channels()?;
-            for name in &names{
-                let c=all.iter_mut().find(|c|c.name==*name).context("channel")?;
-                ensure!((role!="Judge"&&op!="alias")||c.api(),"Judge requires API");
-                probe(h,c).await?;
-            }
-            db.tx(|tx|{
-                for name in names {
-                    let present:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM channels WHERE name=?)",[name],|r|r.get(0))?;
-                    ensure!(present,"channel removed");
-                }
-                tx.execute("INSERT OR REPLACE INTO bindings VALUES(?,?)",[role,&v["chain"].to_string()])?;
-                Ok(())
-            })?;
-        }
+        }))},
         "delete"=>db.tx(|tx|{
             tx.execute("DELETE FROM bindings WHERE EXISTS(SELECT 1 FROM json_each(bindings.chain) WHERE value=?)",[id])?;
             tx.execute("DELETE FROM channels WHERE name=?",[id])?;
@@ -285,7 +393,7 @@ async fn operation(h: &Hub, op: &str, v: V) -> Result<V> {
             if seconds==0{tx.execute("DELETE FROM samples WHERE keyid=?",[id])?;}
             Ok(())
         })?,
-        "apply"|"discard"=>return crate::worktree::resolve(h.clone(),id.into(),op=="apply").await,
+
         "clear"=>{
             let mut rooms=h.rooms()?;
             ensure!(rooms.get(id).is_none_or(|r|!r.isolated&&!r.resolving&&matches!(r.state.as_str(),"Done"|"NeedsHuman")),"running");
@@ -338,6 +446,46 @@ fn tool(h: &Hub, name: &str, mut args: V) -> Result<V> {
         _ => bail!("unknown tool"),
     }
 }
+fn schema(name: &str) -> V {
+    let thread = json!({"type":"string","description":"Thread ID from thread_list"});
+    let text =
+        json!({"type":"string","description":"Task, question or reply text","maxLength":32768});
+    let (properties, required) = match name {
+        "thread_read" => (json!({"thread":thread}), vec!["thread"]),
+        "consult_specialist" => (json!({"thread":thread,"text":text}), vec!["thread", "text"]),
+        "thread_post" => (
+            json!({
+                "thread":thread,"text":text,
+                "action":{"type":"string","description":"Defaults to post","enum":["post","claim","reply","pause","resume","transfer","stop","consult"]},
+                "writer":{"type":"string","description":"New write seat for transfer","enum":["Executor","Specialist"]},
+                "client":{"type":"string","description":"Client name for claim or reply"},
+                "ticket":{"type":"string","description":"Pending ticket ID for claim or reply"}
+            }),
+            vec!["thread"],
+        ),
+        "dispatch_task" => (
+            json!({
+                "text":text,"workspace":{"type":"string","description":"Absolute directory, defaults to the server working directory"},
+                "isolate":{"type":"boolean","description":"Use a detached Git worktree at HEAD"},
+                "seconds":{"type":"integer","minimum":1,"maximum":7200,"description":"Wall time limit in seconds"},
+                "max_hops":{"type":"integer","minimum":0,"maximum":20,"description":"Maximum consultations"},
+                "budget":{"type":"number","exclusiveMinimum":0,"description":"Estimated API cost limit"},
+                "writer":{"type":"string","enum":["Executor","Specialist"],"description":"Initial write seat"}
+            }),
+            vec!["text"],
+        ),
+        _ => (json!({}), vec![]),
+    };
+    let mut schema = json!({"type":"object","properties":properties,"required":required,"additionalProperties":false});
+    if name == "thread_post" {
+        schema["allOf"] = json!([
+            {"if":{"properties":{"action":{"enum":["post","consult","reply"]}}},"then":{"required":["text"]}},
+            {"if":{"required":["action"],"properties":{"action":{"const":"transfer"}}},"then":{"required":["writer"]}},
+            {"if":{"required":["action"],"properties":{"action":{"enum":["claim","reply"]}}},"then":{"required":["client","ticket"]}}
+        ]);
+    }
+    schema
+}
 fn rpc(h: &Hub, v: V) -> Result<V> {
     let p = &v["params"];
     let result = match field(&v, "method") {
@@ -346,13 +494,11 @@ fn rpc(h: &Hub, v: V) -> Result<V> {
             if let Ok(mut clients) = h.clients.lock() {
                 clients.insert(name.into(), Instant::now());
             }
-            json!({"protocolVersion":p["protocolVersion"].as_str().unwrap_or("2025-03-26"),"capabilities":{"tools":{}},"serverInfo":{"name":"libraport","version":"0.2.0"}})
+            json!({"protocolVersion":p["protocolVersion"].as_str().unwrap_or("2025-03-26"),"capabilities":{"tools":{}},"serverInfo":{"name":"libraport","version":"0.3.0"}})
         }
         "ping" => json!({}),
         "tools/list" => {
-            json!({"tools":TOOLS.iter().map(|(name,desc)|json!({"name":name,"description":desc,"inputSchema":{"type":"object","properties":{"thread":{"type":"string"},"text":{"type":"string"},"workspace":{"type":"string"},
-                "isolate":{"type":"boolean"},"seconds":{"type":"integer"},"max_hops":{"type":"integer"},"budget":{"type":"number"},
-                "action":{"type":"string","enum":["post","claim","reply","pause","resume","transfer","stop"]},"writer":{"type":"string"},"client":{"type":"string"},"ticket":{"type":"string"}}}})).collect::<Vec<_>>()})
+            json!({"tools":TOOLS.iter().map(|(name,desc)|json!({"name":name,"description":desc,"inputSchema":schema(name)})).collect::<Vec<_>>()})
         }
         "tools/call" => {
             let result = tool(
@@ -380,7 +526,7 @@ async fn mcp(State(h): State<Hub>, headers: HeaderMap, Json(v): Json<V>) -> Resp
         return Code::ACCEPTED.into_response();
     }
     let id = v["id"].clone();
-    Json(rpc(&h, v).unwrap_or_else(
+    Json(tokio::task::spawn_blocking(move ||rpc(&h,v)).await.map_err(anyhow::Error::from).and_then(|v|v).unwrap_or_else(
         |_| json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"Method not found"}}),
     ))
     .into_response()
@@ -429,6 +575,15 @@ pub fn router(h: Hub) -> Router {
         .route("/v1/responses", post(completion))
         .route("/v1/embeddings", post(completion))
         .route("/v1/models", get(models))
+        .route(
+            "/v1/{*unknown}",
+            axum::routing::any(|| async { Code::NOT_FOUND }),
+        )
+        .layer(axum::middleware::from_fn_with_state(
+            h.clone(),
+            crate::metrics::trace,
+        ))
+        .route("/metrics", get(crate::metrics::scrape))
         .route("/api/admin/{op}", post(admin))
         .route("/api/admin/events/{id}", get(events))
         .route(
@@ -479,11 +634,11 @@ mod tests {
         let mut charge = h.db.reserve(field(&capped, "key"), &V::Null)?;
         {
             let mut stats = charge.stats.lock().unwrap();
-            stats.price = 1.;
+            stats.rates.input = 1.;
             stats.usage = json!({"total_tokens":100000});
         }
         charge.finished = true;
-        drop(charge);
+        std::thread::spawn(move || drop(charge)).join().unwrap();
         assert!(h.db.reserve(field(&capped, "key"), &V::Null).is_err());
         let k = h.db.issue(&json!({"quota":1}))?;
         let key = field(&k, "key");

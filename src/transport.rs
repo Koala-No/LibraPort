@@ -19,9 +19,42 @@ pub struct Channel {
     #[serde(skip_serializing)]
     pub key: String,
     pub price: f64,
+    pub input_price: Option<f64>,
+    pub output_price: Option<f64>,
+    pub cached_input_price: Option<f64>,
+    pub reasoning_price: Option<f64>,
     pub models: Vec<String>,
 }
+#[derive(Clone, Copy, Default, Serialize)]
+pub struct Rates {
+    pub input: f64,
+    pub output: f64,
+    pub cached: f64,
+    pub reasoning: f64,
+}
+impl Rates {
+    fn valid(self) -> bool {
+        [self.input, self.output, self.cached, self.reasoning]
+            .iter()
+            .all(|p| p.is_finite() && *p >= 0.)
+    }
+    pub fn ceiling(self, input: u64, output: u64) -> f64 {
+        (input as f64 * self.input.max(self.cached)
+            + output as f64 * self.output.max(self.reasoning))
+            / 1e6
+    }
+}
 impl Channel {
+    pub fn rates(&self) -> Rates {
+        let input = self.input_price.unwrap_or(self.price);
+        let output = self.output_price.unwrap_or(self.price);
+        Rates {
+            input,
+            output,
+            cached: self.cached_input_price.unwrap_or(input),
+            reasoning: self.reasoning_price.unwrap_or(output),
+        }
+    }
     pub fn api(&self) -> bool {
         matches!(self.kind.as_str(), "openai" | "anthropic")
     }
@@ -69,7 +102,7 @@ pub async fn read(mut response: Response) -> Result<V> {
 }
 pub async fn probe(http: &Client, c: &mut Channel) -> Result<()> {
     ensure!(
-        !c.name.trim().is_empty() && c.name.len() <= 80 && c.price >= 0.,
+        !c.name.trim().is_empty() && c.name.len() <= 80 && c.price >= 0. && c.rates().valid(),
         "invalid channel"
     );
     match c.kind.as_str() {
@@ -198,14 +231,67 @@ pub async fn probe(http: &Client, c: &mut Channel) -> Result<()> {
     Ok(())
 }
 #[derive(Default, Clone)]
-pub struct Pool(Arc<Mutex<HashMap<String, (usize, Instant)>>>);
+pub struct Pool(Arc<Mutex<HashMap<String, Health>>>);
+#[derive(Default)]
+struct Health {
+    failures: usize,
+    until: Option<Instant>,
+    probing: bool,
+    ewma: Option<f64>,
+    generation: u64,
+}
+// A dropped probe (client cancellation or payload rejection) reopens the gate.
+struct Attempt<'a> {
+    pool: &'a Pool,
+    name: &'a str,
+    generation: u64,
+    probe: bool,
+}
+impl Drop for Attempt<'_> {
+    fn drop(&mut self) {
+        if self.probe
+            && let Ok(mut map) = self.pool.0.lock()
+            && let Some(h) = map.get_mut(self.name)
+            && h.generation == self.generation
+        {
+            h.probing = false;
+        }
+    }
+}
+impl Attempt<'_> {
+    fn record(self, success: bool, elapsed: Duration) {
+        let Ok(mut map) = self.pool.0.lock() else {
+            return;
+        };
+        let Some(h) = map.get_mut(self.name) else {
+            return;
+        };
+        if h.generation != self.generation {
+            return;
+        }
+        h.probing = false;
+        if success {
+            let sample = elapsed.as_secs_f64() * 1000.;
+            h.ewma = Some(h.ewma.map_or(sample, |old| old * 0.8 + sample * 0.2));
+            h.until = None;
+            h.failures = 0;
+            if self.probe {
+                h.generation += 1;
+            }
+        } else {
+            h.until = Some(Instant::now() + Duration::from_secs([60, 300, 900][h.failures.min(2)]));
+            h.failures += 1;
+            h.generation += 1;
+        }
+    }
+}
 #[derive(Default, Serialize)]
 pub struct Metrics {
     pub attempts: Vec<V>,
     pub usage: V,
     pub ttft: u128,
     pub channel: String,
-    pub price: f64,
+    pub rates: Rates,
     pub status: u16,
 }
 pub type Stats = Arc<Mutex<Metrics>>;
@@ -229,6 +315,8 @@ fn accounting(usage: &V) -> V {
     }
     for (group, key) in [
         ("prompt_tokens_details", "cached_tokens"),
+        ("input_tokens_details", "cached_tokens"),
+        ("output_tokens_details", "reasoning_tokens"),
         ("completion_tokens_details", "reasoning_tokens"),
     ] {
         if usage[group][key].is_u64() {
@@ -298,11 +386,36 @@ fn pump(mut r: Response, stream: bool, anth: bool, protocol: Protocol, stats: St
     })
 }
 impl Pool {
-    pub fn cooldowns(&self) -> V {
+    fn enter<'a>(&'a self, name: &'a str) -> Option<Attempt<'a>> {
+        let mut map = self.0.lock().ok()?;
+        let h = map.entry(name.into()).or_default();
+        if h.probing || h.until.is_some_and(|t| t > Instant::now()) {
+            return None;
+        }
+        h.probing = h.until.is_some();
+        Some(Attempt {
+            pool: self,
+            name,
+            generation: h.generation,
+            probe: h.probing,
+        })
+    }
+    pub fn health(&self) -> V {
         let mut result = json!({});
-        if let Ok(entries) = self.0.lock() {
-            for (name, (_, until)) in entries.iter() {
-                result[name] = json!(until.saturating_duration_since(Instant::now()).as_secs());
+        if let Ok(map) = self.0.lock() {
+            for (name, h) in map.iter() {
+                let left = h
+                    .until
+                    .map(|t| t.saturating_duration_since(Instant::now()))
+                    .unwrap_or_default();
+                let state = if h.until.is_none() {
+                    "healthy"
+                } else if left.is_zero() {
+                    "half_open"
+                } else {
+                    "cooling"
+                };
+                result[name] = json!({"state":state,"ttft_ms":h.ewma,"seconds":left.as_secs_f64().ceil() as u64});
             }
         }
         result
@@ -320,13 +433,9 @@ impl Pool {
         let mut last = 503;
         for c in channels {
             let t = Instant::now();
-            if self
-                .0
-                .lock()
-                .is_ok_and(|m| m.get(&c.name).is_some_and(|(_, until)| *until > t))
-            {
+            let Some(attempt) = self.enter(&c.name) else {
                 continue;
-            }
+            };
             let anth = c.kind == "anthropic";
             if anth && embedding {
                 continue;
@@ -392,27 +501,19 @@ impl Pool {
                     .push(json!({"name":c.name,"status":last,"ms":t.elapsed().as_millis()}));
                 m.status = last;
                 m.channel = c.name.clone();
-                m.price = c.price;
+                m.rates = c.rates();
                 if ready.is_some() {
                     m.ttft = start.elapsed().as_millis();
                 }
             }
             if let Some(p) = ready {
-                if let Ok(mut m) = self.0.lock() {
-                    m.remove(&c.name);
-                }
+                attempt.record(true, t.elapsed());
                 return Ok(p);
             }
             if last != 429 && last < 500 {
                 return Err(last);
             }
-            if let Ok(mut m) = self.0.lock() {
-                let n = m.get(&c.name).map_or(0, |(i, _)| (i + 1).min(2));
-                m.insert(
-                    c.name,
-                    (n, Instant::now() + Duration::from_secs([60, 300, 900][n])),
-                );
-            }
+            attempt.record(false, t.elapsed());
         }
         Err(last)
     }
@@ -515,7 +616,10 @@ mod tests {
                 )
                 .await;
             assert_eq!(result.is_err(), name.starts_with('4'));
-            assert_eq!(pool.0.lock().unwrap().is_empty(), name.starts_with('4'));
+            assert_eq!(
+                pool.health()["a"]["state"] == "healthy",
+                name.starts_with('4')
+            );
         }
         let stats = Stats::default();
         let mut stream = Pool::default()
@@ -531,4 +635,60 @@ mod tests {
         assert!(stream.next().await.unwrap().unwrap().contains("ok"));
         assert_eq!(stats.lock().unwrap().attempts.len(), 2);
     }
+}
+
+#[tokio::test]
+async fn v03_half_open() -> Result<()> {
+    use axum::{Router, routing::post};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let count = Arc::new(AtomicUsize::new(0));
+    let calls = count.clone();
+    let app = Router::new().route(
+        "/chat/completions",
+        post(move || {
+            let index = calls.fetch_add(1, Ordering::Relaxed);
+            async move {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                if index < 2 {
+                    (axum::http::StatusCode::SERVICE_UNAVAILABLE, "")
+                } else {
+                    (
+                        axum::http::StatusCode::OK,
+                        r#"{"choices":[{"message":{"content":"ok"}}]}"#,
+                    )
+                }
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let upstream = Channel {
+        name: "local".into(),
+        url: format!("http://{}", listener.local_addr()?),
+        ..Default::default()
+    };
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    let pool = Pool::default();
+    let http = client()?;
+    let request = || {
+        pool.start(
+            &http,
+            vec![upstream.clone()],
+            json!({"messages":[]}),
+            Protocol::Chat,
+            Stats::default(),
+        )
+    };
+    assert!(request().await.is_err());
+    for (seconds, success) in [(60, false), (300, true)] {
+        assert_eq!(pool.health()["local"]["seconds"], seconds);
+        pool.0.lock().unwrap().get_mut("local").unwrap().until = Some(Instant::now());
+        assert_eq!(pool.health()["local"]["state"], "half_open");
+        let before = count.load(Ordering::Relaxed);
+        let (one, two) = tokio::join!(request(), request());
+        assert_eq!(one.is_ok() || two.is_ok(), success);
+        assert_eq!(count.load(Ordering::Relaxed), before + 1);
+    }
+    assert_eq!(pool.health()["local"]["state"], "healthy");
+    assert!(pool.health()["local"]["ttft_ms"].is_number());
+    Ok(())
 }

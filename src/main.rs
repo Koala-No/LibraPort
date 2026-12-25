@@ -4,6 +4,7 @@ mod gateway_tests;
 mod host;
 mod ingress;
 mod judge;
+mod metrics;
 mod output;
 mod room;
 mod transport;
@@ -52,16 +53,23 @@ async fn bridge(address: &str) -> Result<()> {
     Ok(())
 }
 async fn doctor(path: &Path, address: &str, as_json: bool) -> Result<()> {
-    let db = if path.exists() {
-        vault::Vault::inspect(path)?
-    } else {
-        vault::Vault::open(Path::new(":memory:"))?
-    };
-    let integrity: String =
-        db.tx(|tx| Ok(tx.query_row("PRAGMA quick_check", [], |r| r.get(0))?))?;
-    let journal: String = db.tx(|tx| Ok(tx.query_row("PRAGMA journal_mode", [], |r| r.get(0))?))?;
-    let judge = db.chain("Judge").is_ok_and(|chain| !chain.is_empty());
-    let h = Hub::new(db)?;
+    let owned = path.to_owned();
+    let (h, integrity, journal, judge) = tokio::task::spawn_blocking(move || -> Result<_> {
+        let path = owned.as_path();
+        let db = if path.exists() {
+            vault::Vault::inspect(path)?
+        } else {
+            vault::Vault::open(Path::new(":memory:"))?
+        };
+        let integrity: String =
+            db.tx(|tx| Ok(tx.query_row("PRAGMA quick_check", [], |r| r.get(0))?))?;
+        let journal: String =
+            db.tx(|tx| Ok(tx.query_row("PRAGMA journal_mode", [], |r| r.get(0))?))?;
+        let judge = db.chain("Judge").is_ok_and(|chain| !chain.is_empty());
+        let h = Hub::new(db)?;
+        Ok((h, integrity, journal, judge))
+    })
+    .await??;
     let checks = ingress::readiness(&h).await?;
     let busy = tokio::net::TcpStream::connect(address).await.is_ok();
     if as_json {
@@ -120,7 +128,7 @@ async fn main() -> Result<()> {
         }
         Some("serve") => {}
         _ => {
-            println!("libraport 0.2.0\nserve | mcp | doctor [--json]");
+            println!("libraport 0.3.0\nserve | mcp | doctor [--json]");
             return Ok(());
         }
     }
@@ -132,24 +140,32 @@ async fn main() -> Result<()> {
         .truncate(false)
         .open(dir.join("server.lock"))?;
     guard.try_lock()?;
-    let db = vault::Vault::open(&path)?;
-    let mut h = Hub::new(db.clone())?;
-    h.data = dir.canonicalize()?;
-    h.recover()?;
+    let (db, h) = tokio::task::spawn_blocking(move || -> Result<_> {
+        let db = vault::Vault::open(&path)?;
+        let mut h = Hub::new(db.clone())?;
+        h.data = dir.canonicalize()?;
+        h.recover()?;
+        Ok((db, h))
+    })
+    .await??;
     worktree::recover(&h).await?;
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(Duration::from_secs(1)).await;
-            let _ = db.tx(|tx| {
-                tx.execute("DELETE FROM samples WHERE expires<=unixepoch()", [])?;
-                Ok(())
-            });
+            let _ = db
+                .run(|db| {
+                    db.tx(|tx| {
+                        tx.execute("DELETE FROM samples WHERE expires<=unixepoch()", [])?;
+                        Ok(())
+                    })
+                })
+                .await;
         }
     });
     let web = PathBuf::from(std::env::var_os("LIBRAPORT_WEB").unwrap_or_else(|| "web/dist".into()));
     let app = ingress::router(h)
         .fallback_service(ServeDir::new(&web).fallback(ServeFile::new(web.join("index.html"))));
-    println!("LibraPort · 枢衡 v0.2.0 http://{address}");
+    println!("LibraPort · 枢衡 v0.3.0 http://{address}");
     tokio::select! {r=axum::serve(listener,app).into_future()=>r?,_=shutdown()=>{}}
     Ok(())
 }

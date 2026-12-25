@@ -22,6 +22,7 @@ pub struct Room {
     pub resolving: bool,
     pub patch: Option<String>,
     pub events: VecDeque<V>,
+    title: String,
     pub pending: V,
     pub state: String,
     reply: Option<tokio::sync::oneshot::Sender<String>>,
@@ -39,6 +40,7 @@ pub struct Hub {
     pub changed: tokio::sync::broadcast::Sender<String>,
     pub http: reqwest::Client,
     pub pool: Pool,
+    pub active: Arc<std::sync::atomic::AtomicUsize>,
     pub rooms: Arc<Mutex<HashMap<String, Room>>>,
     pub clients: Arc<Mutex<HashMap<String, Instant>>>,
 }
@@ -53,6 +55,7 @@ impl Hub {
             http: crate::transport::client()?,
             changed: tokio::sync::broadcast::channel(256).0,
             pool: Pool::default(),
+            active: Default::default(),
             rooms: Default::default(),
             clients: Default::default(),
         })
@@ -61,6 +64,16 @@ impl Hub {
         self.rooms
             .lock()
             .map_err(|_| anyhow::anyhow!("room unavailable"))
+    }
+    pub async fn record(&self, id: &str, role: &str, kind: &str, text: &str) -> Result<()> {
+        let hub = self.clone();
+        let (id, role, kind, text) = (
+            id.to_owned(),
+            role.to_owned(),
+            kind.to_owned(),
+            text.to_owned(),
+        );
+        tokio::task::spawn_blocking(move || hub.emit(&id, &role, &kind, &text)).await?
     }
     pub fn emit(&self, id: &str, role: &str, kind: &str, text: &str) -> Result<()> {
         let mut rooms = self.rooms()?;
@@ -114,7 +127,7 @@ impl Hub {
         Ok(V::Array(
             self.rooms()?
                 .iter()
-                .map(|(id, r)| json!({"thread":id,"isolated":r.isolated,"state":r.state,"started":r.started,"updated":r.updated,"cost":costs.iter().find(|v|v["owner"]==*id).map(|v|&v["cost"]),"hops":r.hops,"max_hops":r.max_hops,"seq":r.seq,"pending":r.pending}))
+                .map(|(id, r)| json!({"thread":id,"title":r.title,"isolated":r.isolated,"state":r.state,"started":r.started,"updated":r.updated,"cost":costs.iter().find(|v|v["owner"]==*id).map(|v|&v["cost"]),"hops":r.hops,"max_hops":r.max_hops,"seq":r.seq,"pending":r.pending}))
                 .collect(),
         ))
     }
@@ -169,6 +182,7 @@ impl Hub {
             id.clone(),
             Room {
                 isolated,
+                title: clip(goal, 96).to_owned(),
                 state: "Triaging".into(),
                 max_hops: job.judge.max_hops,
                 control: Some(tx),
@@ -266,21 +280,25 @@ impl Job {
                 if crate::worktree::remove(&self.hub, &self.id).await.is_err() {
                     let _ = self
                         .hub
-                        .emit(&self.id, "Git", "diagnosis", "工作树创建或清理失败");
+                        .record(&self.id, "Git", "diagnosis", "工作树创建或清理失败")
+                        .await;
                 }
             } else if crate::worktree::snapshot(&self.hub, &self.id)
                 .await
                 .is_err()
             {
-                let _ = self.hub.emit(
-                    &self.id,
-                    "Git",
-                    "diagnosis",
-                    "差异超限或无法读取，请检查工作树",
-                );
+                let _ = self
+                    .hub
+                    .record(
+                        &self.id,
+                        "Git",
+                        "diagnosis",
+                        "差异超限或无法读取，请检查工作树",
+                    )
+                    .await;
             }
         }
-        let _ = self.hub.db.release(&self.id);
+        let _ = self.hub.db.relinquish(&self.id).await;
         let state = if matches!(result, Ok(Ok(()))) && self.judge.phase == Done {
             "Done"
         } else {
@@ -295,12 +313,16 @@ impl Job {
                     .unwrap_or("Check channel and workspace"),
                 _ => "Hop limit",
             };
-            let _ = self.hub.emit(
-                &self.id,
-                "Judge",
-                "diagnosis",
-                &json!({"reason":reason,"seats":self.history,"hops":self.judge.hops}).to_string(),
-            );
+            let _ = self
+                .hub
+                .record(
+                    &self.id,
+                    "Judge",
+                    "diagnosis",
+                    &json!({"reason":reason,"seats":self.history,"hops":self.judge.hops})
+                        .to_string(),
+                )
+                .await;
         }
         if let Ok(mut rooms) = self.hub.rooms() {
             if let Some(r) = rooms.get_mut(&self.id) {
@@ -309,7 +331,7 @@ impl Job {
                 r.reply = None;
             }
         }
-        let _ = self.hub.emit(&self.id, "Judge", "phase", state);
+        let _ = self.hub.record(&self.id, "Judge", "phase", state).await;
     }
     async fn relay(&mut self) -> Result<()> {
         let mut paused = false;
@@ -327,10 +349,11 @@ impl Job {
             if write && !paused {
                 self.hub
                     .db
-                    .lease(&self.dir.to_string_lossy(), &self.id, &seat)
+                    .acquire(&self.dir.to_string_lossy(), &self.id, &seat)
+                    .await
                     .map_err(|_| Stop("Workspace busy"))?;
             } else {
-                self.hub.db.release(&self.id)?;
+                self.hub.db.relinquish(&self.id).await?;
             }
             let instruction = if execution_brief {
                 "Return a compact ExecutionBrief as JSON with goal, steps and acceptance checks."
@@ -352,28 +375,30 @@ impl Job {
                 }
             };
             let prompt = format!("{instruction}\nGoal: {}\n{}", self.goal, self.context);
-            self.hub.emit(
-                &self.id,
-                &seat,
-                if execution_brief && !paused {
-                    "activity"
-                } else {
-                    "phase"
-                },
-                if paused {
-                    "Paused"
-                } else if execution_brief {
-                    "ExecutionBrief"
-                } else {
-                    match phase {
-                        Triaging => "Triaging",
-                        Executing => "Executing",
-                        Planning => "Planning",
-                        Consulting => "Consulting",
-                        _ => "Reviewing",
-                    }
-                },
-            )?;
+            self.hub
+                .record(
+                    &self.id,
+                    &seat,
+                    if execution_brief && !paused {
+                        "activity"
+                    } else {
+                        "phase"
+                    },
+                    if paused {
+                        "Paused"
+                    } else if execution_brief {
+                        "ExecutionBrief"
+                    } else {
+                        match phase {
+                            Triaging => "Triaging",
+                            Executing => "Executing",
+                            Planning => "Planning",
+                            Consulting => "Consulting",
+                            _ => "Reviewing",
+                        }
+                    },
+                )
+                .await?;
             let result = tokio::select! {
                 biased;
                 message = self.rx.recv() => {
@@ -392,12 +417,12 @@ impl Job {
                             paused = false;
                         }
                         action if action=="consult"||field(&message,"text").split_whitespace().next().is_some_and(|s|s.eq_ignore_ascii_case("@specialist")) => {
-                            self.hub.db.release(&self.id)?;
+                            self.hub.db.relinquish(&self.id).await?;
                             self.judge.advance(false, true, None);
                             execution_brief = false;
                             let diff = host::diff(&self.dir).await.unwrap_or_default();
                             self.context = brief(&self.goal, &self.context, &diff, field(&message, "text")).to_string();
-                            self.hub.emit(&self.id,"Judge","brief",&self.context)?;
+                            self.hub.record(&self.id,"Judge","brief",&self.context).await?;
                             paused = false;
                         }
                         _ => {
@@ -415,7 +440,7 @@ impl Job {
                     }
                     continue;
                 }
-                result = call(&self.hub, &self.id, &seat, &self.dir, &prompt, write,
+                result = checked_call(phase,execution_brief,&self.hub, &self.id, &seat, &self.dir, &prompt, write,
                               &mut self.sessions, &mut self.remaining), if !paused => result
             };
             self.clear()?;
@@ -426,22 +451,17 @@ impl Job {
                 }
                 Err(e) => return Err(e),
             };
-            self.hub.emit(
-                &self.id,
-                &seat,
-                if execution_brief { "brief" } else { "answer" },
-                &answer,
-            )?;
+            self.hub
+                .record(
+                    &self.id,
+                    &seat,
+                    if execution_brief { "brief" } else { "answer" },
+                    &answer,
+                )
+                .await?;
             self.history
                 .insert(seat.clone(), clip(&answer, 1500).into());
-            let obj = serde_json::from_str::<V>(
-                answer
-                    .trim()
-                    .trim_start_matches("```json")
-                    .trim_end_matches("```")
-                    .trim(),
-            )
-            .unwrap_or_default();
+            let obj = object(&answer).unwrap_or(V::Null);
             if execution_brief {
                 execution_brief = false;
                 self.context = clip(&answer, 6000).into();
@@ -460,7 +480,7 @@ impl Job {
                 failure,
             );
             if self.judge.phase == Consulting {
-                self.hub.db.release(&self.id)?;
+                self.hub.db.relinquish(&self.id).await?;
                 let diff = host::diff(&self.dir).await.unwrap_or_default();
                 self.context = brief(
                     &self.goal,
@@ -469,7 +489,9 @@ impl Job {
                     failure.unwrap_or_else(|| field(&obj, "consult_specialist")),
                 )
                 .to_string();
-                self.hub.emit(&self.id, "Judge", "brief", &self.context)?;
+                self.hub
+                    .record(&self.id, "Judge", "brief", &self.context)
+                    .await?;
             } else {
                 self.context = clip(&answer, 6000).into();
                 execution_brief = phase == Planning && self.judge.phase == Executing;
@@ -493,6 +515,61 @@ impl std::fmt::Display for Stop {
     }
 }
 impl std::error::Error for Stop {}
+fn object(text: &str) -> Option<V> {
+    text.match_indices('{').take(32).find_map(|(offset, _)| {
+        serde_json::Deserializer::from_str(&text[offset..])
+            .into_iter::<V>()
+            .next()?
+            .ok()
+            .filter(V::is_object)
+    })
+}
+async fn checked_call(
+    phase: crate::judge::Phase,
+    brief: bool,
+    hub: &Hub,
+    id: &str,
+    seat: &str,
+    dir: &std::path::Path,
+    prompt: &str,
+    write: bool,
+    sessions: &mut HashMap<String, String>,
+    remaining: &mut f64,
+) -> Result<String> {
+    if seat != "Judge" {
+        return call(hub, id, seat, dir, prompt, write, sessions, remaining).await;
+    }
+    let mut instruction = format!(
+        "{prompt}
+Return one JSON object without prose or fences."
+    );
+    for attempt in 0..2 {
+        let answer = call(hub, id, seat, dir, &instruction, write, sessions, remaining).await?;
+        if let Some(v) = object(&answer) {
+            let valid = if brief {
+                v["steps"].is_array() && !v["acceptance"].is_null()
+            } else if phase == Reviewing {
+                v["passed"].is_boolean() || v["error"].is_string()
+            } else {
+                v["answer"].is_string() || v["plan"] == true || v["consult_specialist"].is_string()
+            };
+            if valid {
+                return Ok(v.to_string());
+            }
+        }
+        if attempt == 0 {
+            hub.record(id, seat, "activity", "裁判输出格式无效，正在修复")
+                .await?;
+            instruction = format!(
+                "{prompt}
+Repair only the JSON format and required fields of this response. Return one object.
+{}",
+                clip(&answer, 4096)
+            );
+        }
+    }
+    bail!(Stop("Invalid Judge JSON after repair"))
+}
 async fn call(
     hub: &Hub,
     id: &str,
@@ -503,9 +580,14 @@ async fn call(
     sessions: &mut HashMap<String, String>,
     remaining: &mut f64,
 ) -> Result<String> {
-    let channels = hub.db.chain(seat).map_err(|_| Stop("Configure role"))?;
+    let role = seat.to_owned();
+    let channels = hub
+        .db
+        .run(move |db| db.chain(&role))
+        .await
+        .map_err(|_| Stop("Configure role"))?;
     for (hops, channel) in channels.into_iter().enumerate() {
-        hub.emit(id, seat, "channel", &channel.name)?;
+        hub.record(id, seat, "channel", &channel.name).await?;
         let mut started = false;
         let result = match channel.kind.as_str() {
             "cli" => {
@@ -521,7 +603,10 @@ async fn call(
                         if event["failed"] == true {
                             failure = clip(field(&event, "text"), 1000).into();
                         }
-                        hub.emit(id, seat, "delta", field(&event, "text"))
+                        // The CLI parser requires an ordered synchronous callback.
+                        tokio::task::block_in_place(|| {
+                            hub.emit(id, seat, "delta", field(&event, "text"))
+                        })
                     })
                     .await;
                 if result
@@ -540,11 +625,19 @@ async fn call(
             }
             "mcp" => {
                 let (tx, rx) = tokio::sync::oneshot::channel();
+                let pending = json!({"ticket":vault::id()?,"client":channel.model,"role":seat,"write":write,"workspace":dir,"prompt":prompt});
+                let thread = id.to_owned();
+                let pending = hub
+                    .db
+                    .run(move |db| {
+                        db.ticket(&thread, "offered", &pending)?;
+                        Ok(pending)
+                    })
+                    .await?;
                 {
                     let mut rooms = hub.rooms()?;
                     let r = rooms.get_mut(id).context("thread")?;
-                    r.pending = json!({"ticket":vault::id()?,"client":channel.model,"role":seat,"write":write,"workspace":dir,"prompt":prompt});
-                    hub.db.ticket(id, "offered", &r.pending)?;
+                    r.pending = pending;
                     r.reply = Some(tx);
                 }
                 let result = tokio::time::timeout(Duration::from_secs(90), rx).await;
@@ -592,7 +685,12 @@ async fn api(
 ) -> Result<String> {
     let begin = Instant::now();
     let stats = Stats::default();
-    let price = channel.price;
+    let rates = channel.rates();
+    let price = rates
+        .input
+        .max(rates.cached)
+        .max(rates.output)
+        .max(rates.reasoning);
     let limit = if price > 0. {
         ((*remaining * 1_000_000. / price) as usize)
             .saturating_sub(prompt.len() + 64)
@@ -628,29 +726,44 @@ async fn api(
                 let value: V = serde_json::from_str(data)?;
                 if let Some(text) = value["choices"][0]["delta"]["content"].as_str() {
                     answer.push_str(text);
-                    hub.emit(id, seat, "delta", text)?;
+                    hub.record(id, seat, "delta", text).await?;
                 }
             }
         }
         Ok(())
     }
     .await;
-    let m = stats.lock().map_err(|_| anyhow::anyhow!("metrics"))?;
-    let cost = if !*started {
-        0.
-    } else if m.usage.is_null() {
-        (answer.len() + prompt.len()) as f64 * price / 1e6
-    } else {
-        vault::cost(&m.usage, price)
+    let details = {
+        let m = stats.lock().map_err(|_| anyhow::anyhow!("metrics"))?;
+        let usage = if !*started {
+            json!({})
+        } else if m.usage.is_null() {
+            json!({"estimated":true,"input_tokens":prompt.len().div_ceil(4),"output_tokens":answer.len().div_ceil(4)})
+        } else {
+            m.usage.clone()
+        };
+        let billing = vault::breakdown(&usage, rates);
+        *remaining -= billing["total"].as_f64().context("cost")?;
+        let ms = begin.elapsed().as_millis();
+        let tokens = usage["completion_tokens"]
+            .as_u64()
+            .or(usage["output_tokens"].as_u64())
+            .unwrap_or_default();
+        let tpot = ms.saturating_sub(m.ttft) / u128::from(tokens.saturating_sub(1).max(1));
+        json!({"endpoint":"room","consumer":format!("room:{seat}"),"ms":ms,"tpot":tpot,"hops":hops,"channel":m.channel,"usage":usage,"ttft":m.ttft,"cost":billing["total"],"billing":billing,"attempts":m.attempts,"status":if result.is_err()&&m.status<=200{502}else{m.status}})
     };
-    *remaining -= cost;
-    let ms = begin.elapsed().as_millis();
-    let tokens = m.usage["completion_tokens"]
-        .as_u64()
-        .or(m.usage["output_tokens"].as_u64())
-        .unwrap_or(answer.len().div_ceil(4) as u64);
-    let tpot = ms.saturating_sub(m.ttft) / u128::from(tokens.saturating_sub(1).max(1));
-    hub.db.tx(|db|{db.execute("INSERT INTO ledger VALUES(?,?,unixepoch(),?)",rusqlite::params![vault::id()?,id,json!({"consumer":format!("room:{seat}"),"ms":ms,"tpot":tpot,"hops":hops,"channel":m.channel,"usage":m.usage,"ttft":m.ttft,"cost":cost,"attempts":m.attempts,"status":if result.is_err()&&m.status<=200{502}else{m.status}}).to_string()])?;Ok(())})?;
+    let owner = id.to_owned();
+    hub.db
+        .run(move |db| {
+            db.tx(|tx| {
+                tx.execute(
+                    "INSERT INTO ledger VALUES(?,?,unixepoch(),?)",
+                    rusqlite::params![vault::id()?, owner, details.to_string()],
+                )?;
+                Ok(())
+            })
+        })
+        .await?;
     ensure!(*remaining >= 0., Stop("Budget"));
     result?;
     ensure!(!answer.is_empty(), "empty response");
@@ -672,7 +785,7 @@ impl Hub {
     pub fn recover(&self) -> Result<()> {
         let mut rooms = self.rooms()?;
         self.db.tx(|db|{
-            db.execute_batch("INSERT OR REPLACE INTO ledger SELECT id,keyid,started,details FROM billing WHERE id NOT IN (SELECT id FROM ledger); DELETE FROM leases; DELETE FROM samples WHERE expires<=unixepoch(); UPDATE ledger SET details=json_object('status',499) WHERE details='{}';")?;
+            db.execute_batch("INSERT OR REPLACE INTO ledger SELECT id,keyid,started,details FROM billing WHERE id NOT IN (SELECT id FROM ledger); DELETE FROM leases; DELETE FROM samples WHERE expires<=unixepoch(); UPDATE ledger SET details=json_set(json_remove(details,'$.reserved'),'$.status',499) WHERE details='{}' OR json_type(details,'$.reserved') IS NOT NULL;")?;
             let mut stmt=db.prepare("SELECT thread,meta FROM events WHERE thread IS NOT NULL ORDER BY seq")?;
             let mut rows=stmt.query([])?;
             while let Some(row)=rows.next()? {
