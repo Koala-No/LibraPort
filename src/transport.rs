@@ -12,6 +12,10 @@ use std::{
 #[derive(Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct Channel {
+    #[serde(skip)]
+    pub revision: [u8; 12],
+    #[serde(skip)]
+    pub retired: Arc<std::sync::atomic::AtomicBool>,
     pub name: String,
     pub kind: String,
     pub url: String,
@@ -86,6 +90,7 @@ impl Channel {
 }
 pub fn client() -> Result<Client> {
     Ok(Client::builder()
+        .tcp_nodelay(true)
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(5))
         .read_timeout(Duration::from_secs(45))
@@ -386,8 +391,22 @@ fn pump(mut r: Response, stream: bool, anth: bool, protocol: Protocol, stats: St
     })
 }
 impl Pool {
-    fn enter<'a>(&'a self, name: &'a str) -> Option<Attempt<'a>> {
+    pub fn reset(&self, name: &str) {
+        if let Ok(mut map) = self.0.lock()
+            && let Some(health) = map.get_mut(name)
+        {
+            *health = Health {
+                generation: health.generation.wrapping_add(1),
+                ..Default::default()
+            };
+        }
+    }
+    fn enter<'a>(&'a self, channel: &'a Channel) -> Option<Attempt<'a>> {
         let mut map = self.0.lock().ok()?;
+        if channel.retired.load(std::sync::atomic::Ordering::Acquire) {
+            return None;
+        }
+        let name = channel.name.as_str();
         let h = map.entry(name.into()).or_default();
         if h.probing || h.until.is_some_and(|t| t > Instant::now()) {
             return None;
@@ -399,6 +418,26 @@ impl Pool {
             generation: h.generation,
             probe: h.probing,
         })
+    }
+    pub fn order(&self, channels: &mut [Channel], strategy: &str) {
+        if strategy == "priority" {
+            return;
+        }
+        let Ok(map) = self.0.lock() else { return };
+        let ttft = |c: &Channel| {
+            map.get(&c.name)
+                .and_then(|h| h.ewma)
+                .unwrap_or(f64::INFINITY)
+        };
+        let price = |c: &Channel| c.rates().input + c.rates().output;
+        channels.sort_by(|a, b| {
+            if strategy == "lowest_cost" {
+                return price(a)
+                    .total_cmp(&price(b))
+                    .then_with(|| ttft(a).total_cmp(&ttft(b)));
+            }
+            ttft(a).total_cmp(&ttft(b))
+        });
     }
     pub fn health(&self) -> V {
         let mut result = json!({});
@@ -433,7 +472,7 @@ impl Pool {
         let mut last = 503;
         for c in channels {
             let t = Instant::now();
-            let Some(attempt) = self.enter(&c.name) else {
+            let Some(attempt) = self.enter(&c) else {
                 continue;
             };
             let anth = c.kind == "anthropic";
@@ -467,6 +506,11 @@ impl Pool {
                 "chat/completions"
             };
             let req = c.request(http, method).map_err(|_| 400u16)?.json(&payload);
+            if let Ok(mut m) = stats.lock() {
+                m.usage = V::Null;
+                m.channel = c.name.clone();
+                m.rates = c.rates();
+            }
             let mut ready = None;
             last = match req.send().await {
                 Ok(r) if r.status().is_success() => {
@@ -500,8 +544,6 @@ impl Pool {
                 m.attempts
                     .push(json!({"name":c.name,"status":last,"ms":t.elapsed().as_millis()}));
                 m.status = last;
-                m.channel = c.name.clone();
-                m.rates = c.rates();
                 if ready.is_some() {
                     m.ttft = start.elapsed().as_millis();
                 }
@@ -690,5 +732,65 @@ async fn v03_half_open() -> Result<()> {
     }
     assert_eq!(pool.health()["local"]["state"], "healthy");
     assert!(pool.health()["local"]["ttft_ms"].is_number());
+    Ok(())
+}
+
+#[tokio::test]
+async fn v05_adaptive_routing() -> Result<()> {
+    use axum::{Json, Router, routing::post};
+    let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}", socket.local_addr()?);
+    let app = Router::new().route(
+        "/chat/completions",
+        post(|| async { Json(json!({"choices":[{"message":{"content":"ok"}}]})) }),
+    );
+    tokio::spawn(async move { axum::serve(socket, app).await });
+    let pool = Pool::default();
+    let http = client()?;
+    let channel = |name: &str, price| Channel {
+        name: name.into(),
+        price,
+        url: url.clone(),
+        model: "mock".into(),
+        kind: "openai".into(),
+        ..Default::default()
+    };
+    let candidates = vec![
+        channel("unmeasured", 2.),
+        channel("low", 1.),
+        channel("fast", 3.),
+    ];
+    let call = |strategy: &str| {
+        let mut chain = candidates.clone();
+        pool.order(&mut chain, strategy);
+        let stats = Stats::default();
+        let request = pool.start(
+            &http,
+            chain,
+            json!({"messages":[]}),
+            Protocol::Chat,
+            stats.clone(),
+        );
+        async move {
+            drop(request.await.unwrap());
+            stats.lock().unwrap().channel.clone()
+        }
+    };
+    assert_eq!(call("priority").await, "unmeasured");
+    {
+        let mut map = pool.0.lock().unwrap();
+        map.clear();
+        for (name, time) in [("low", 150.), ("fast", 1.)] {
+            map.entry(name.into()).or_default().ewma = Some(time);
+        }
+    }
+    assert_eq!(call("lowest_ttft").await, "fast");
+    assert_eq!(call("lowest_cost").await, "low");
+    pool.0.lock().unwrap().get_mut("fast").unwrap().until =
+        Some(Instant::now() + Duration::from_secs(60));
+    assert_eq!(call("lowest_ttft").await, "low");
+    pool.0.lock().unwrap().get_mut("fast").unwrap().until = Some(Instant::now());
+    let (one, two) = tokio::join!(call("lowest_ttft"), call("lowest_ttft"));
+    assert_ne!(one, two);
     Ok(())
 }

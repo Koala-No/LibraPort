@@ -4,7 +4,7 @@ use aes_gcm::{
     aead::{Aead, OsRng, Payload, rand_core::RngCore},
 };
 use anyhow::{Context, Result, ensure};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, params};
 use serde_json::{Value as V, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -111,9 +111,87 @@ fn master(path: &Path) -> Result<[u8; 32]> {
 fn cipher(key: &[u8]) -> Result<Aes256Gcm> {
     Aes256Gcm::new_from_slice(key).map_err(|_| anyhow::anyhow!("invalid envelope"))
 }
+mod batch;
+mod live;
+use batch::Write;
+use live::{Live, Routes};
+use tokio::sync::mpsc::OwnedPermit;
+
+fn now() -> Result<i64> {
+    Ok(std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs() as i64)
+}
+
 #[derive(Clone)]
-pub struct Vault(Arc<Mutex<Connection>>, [u8; 32]);
+pub struct Vault(
+    Arc<Mutex<Connection>>,
+    [u8; 32],
+    Arc<Mutex<Live>>,
+    Arc<batch::Writer>,
+);
 impl Vault {
+    fn attach(db: Connection, path: &Path) -> Result<Self> {
+        let readonly = db.is_readonly("main")?;
+        let db = Arc::new(Mutex::new(db));
+        let writer = if readonly {
+            batch::Writer::default()
+        } else {
+            batch::start(db.clone())?
+        };
+        let vault = Self(db, master(path)?, Arc::default(), Arc::new(writer));
+        vault.change(|_| Ok(()))?;
+        Ok(vault)
+    }
+
+    pub fn flush(&self) -> Result<()> {
+        if let Some(writer) = &self.3.sender {
+            let (send, recv) = std::sync::mpsc::channel();
+            if tokio::runtime::Handle::try_current().is_ok() {
+                writer
+                    .try_send(Write::Flush(send))
+                    .map_err(|_| anyhow::anyhow!("writer unavailable"))?;
+            } else {
+                writer
+                    .blocking_send(Write::Flush(send))
+                    .map_err(|_| anyhow::anyhow!("writer unavailable"))?;
+            }
+            recv.recv().context("ledger flush failed")?;
+        }
+        Ok(())
+    }
+
+    // Serialize configuration commits with admission and settlement, never with the writer.
+    pub fn change<T>(&self, f: impl FnOnce(&rusqlite::Transaction) -> Result<T>) -> Result<T> {
+        let mut live = self.2.lock().ok().context("cache unavailable")?;
+        self.flush()?;
+        let (value, mut next) = self.tx(|tx| Ok((f(tx)?, self.load(tx)?)))?;
+        // Reuse the cancellation flag only while the sealed configuration is unchanged.
+        let fresh = Arc::get_mut(&mut next.routes).context("shared new snapshot")?;
+        for old in &live.routes.channels {
+            if let Some(c) = fresh
+                .channels
+                .iter_mut()
+                .find(|c| c.name == old.name && c.revision == old.revision)
+            {
+                c.retired = old.retired.clone();
+            } else {
+                old.retired
+                    .store(true, std::sync::atomic::Ordering::Release);
+            }
+        }
+        *live = next;
+        Ok(value)
+    }
+    pub fn routes(&self) -> Result<Arc<Routes>> {
+        Ok(self
+            .2
+            .lock()
+            .ok()
+            .context("cache unavailable")?
+            .routes
+            .clone())
+    }
     pub fn inspect(path: &Path) -> Result<Self> {
         ensure!(
             path.with_extension("key").exists() || std::env::var("LIBRAPORT_MASTER_KEY").is_ok(),
@@ -121,15 +199,15 @@ impl Vault {
         );
         let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         db.busy_timeout(Duration::from_secs(5))?;
-        Ok(Self(Arc::new(Mutex::new(db)), master(path)?))
+        Self::attach(db, path)
     }
 
     pub fn open(path: &Path) -> Result<Self> {
         let db = Connection::open(path)?;
         db.busy_timeout(Duration::from_secs(5))?;
         let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
-        ensure!(version <= 3, "unsupported database version");
-        db.execute_batch("PRAGMA journal_mode=WAL;PRAGMA foreign_keys=ON;
+        ensure!(version <= 4, "unsupported database version");
+        db.execute_batch("PRAGMA journal_mode=WAL;PRAGMA synchronous=NORMAL;PRAGMA foreign_keys=ON;
  CREATE TABLE IF NOT EXISTS channels(name TEXT PRIMARY KEY,config TEXT,wrapped BLOB,nonce BLOB,secret BLOB);
  CREATE TABLE IF NOT EXISTS bindings(role TEXT PRIMARY KEY,chain TEXT);
  CREATE TABLE IF NOT EXISTS keys(id TEXT PRIMARY KEY,digest TEXT UNIQUE,remaining INTEGER,expires INTEGER DEFAULT 0);
@@ -141,7 +219,13 @@ impl Vault {
         if version < 3 {
             db.execute_batch("BEGIN IMMEDIATE; CREATE INDEX IF NOT EXISTS ledger_time ON ledger(started); PRAGMA user_version=3; COMMIT;")?;
         }
-        Ok(Self(Arc::new(Mutex::new(db)), master(path)?))
+        if version < 4 {
+            db.execute_batch("BEGIN IMMEDIATE;
+                CREATE TABLE strategies(role TEXT PRIMARY KEY,strategy TEXT NOT NULL CHECK(strategy IN ('priority','lowest_ttft','lowest_cost')));
+                CREATE TRIGGER remove_strategy AFTER DELETE ON bindings BEGIN DELETE FROM strategies WHERE role=OLD.role; END;
+                PRAGMA user_version=4; COMMIT;")?;
+        }
+        Self::attach(db, path)
     }
     pub async fn run<T: Send + 'static>(
         &self,
@@ -166,6 +250,7 @@ impl Vault {
         Ok(value)
     }
     pub fn rows(&self, sql: &str) -> Result<Vec<V>> {
+        self.flush()?;
         self.tx(|db| {
             let mut stmt = db.prepare(sql)?;
             let mut out = vec![];
@@ -175,10 +260,21 @@ impl Vault {
             Ok(out)
         })
     }
-    pub fn save(&self, c: &Channel) -> Result<()> {
+    pub fn save(&self, c: &Channel) -> Result<bool> {
+        let config = serde_json::to_string(c)?;
+        // An unchanged probe must not retire backups held by in-flight chains.
+        if let Some(old) = self
+            .routes()?
+            .channels
+            .iter()
+            .find(|old| old.name == c.name)
+            && old.key == c.key
+            && serde_json::to_string(old)? == config
+        {
+            return Ok(false);
+        }
         let dek = random::<32>()?;
         let nonce = random::<12>()?;
-        let config = serde_json::to_string(c)?;
         let secret = cipher(&dek)?
             .encrypt(
                 Nonce::from_slice(&nonce),
@@ -191,68 +287,54 @@ impl Vault {
         let wrapped = cipher(&self.1)?
             .encrypt(Nonce::from_slice(&nonce), dek.as_slice())
             .map_err(|_| anyhow::anyhow!("wrap failed"))?;
-        self.tx(|db| {
+        self.change(|db| {
             db.execute(
                 "INSERT OR REPLACE INTO channels VALUES(?,?,?,?,?)",
                 params![c.name, config, wrapped, nonce.as_slice(), secret],
             )?;
-            Ok(())
+            Ok(true)
         })
     }
     pub fn channels(&self) -> Result<Vec<Channel>> {
-        self.tx(|db| {
-            let mut stmt =
-                db.prepare("SELECT name,config,wrapped,nonce,secret FROM channels ORDER BY rowid")?;
-            let mut rows = stmt.query([])?;
-            let mut out = vec![];
-            while let Some(row) = rows.next()? {
-                let config: String = row.get(1)?;
-                let mut c: Channel = serde_json::from_str(&config)?;
-                let nonce: Vec<u8> = row.get(3)?;
-                ensure!(
-                    nonce.len() == 12 && row.get::<_, String>(0)? == c.name,
-                    "invalid envelope"
-                );
-                let key = cipher(&self.1)?
+        Ok(self.routes()?.channels.clone())
+    }
+    fn decrypt(&self, db: &Connection) -> Result<Vec<Channel>> {
+        let mut stmt =
+            db.prepare("SELECT name,config,wrapped,nonce,secret FROM channels ORDER BY rowid")?;
+        let mut rows = stmt.query([])?;
+        let mut out = vec![];
+        while let Some(row) = rows.next()? {
+            let config: String = row.get(1)?;
+            let mut c: Channel = serde_json::from_str(&config)?;
+            let nonce: Vec<u8> = row.get(3)?;
+            ensure!(
+                nonce.len() == 12 && row.get::<_, String>(0)? == c.name,
+                "invalid envelope"
+            );
+            c.revision.copy_from_slice(&nonce);
+            let key = cipher(&self.1)?
+                .decrypt(
+                    Nonce::from_slice(&nonce),
+                    row.get::<_, Vec<u8>>(2)?.as_slice(),
+                )
+                .map_err(|_| anyhow::anyhow!("unwrap failed"))?;
+            c.key = String::from_utf8(
+                cipher(&key)?
                     .decrypt(
                         Nonce::from_slice(&nonce),
-                        row.get::<_, Vec<u8>>(2)?.as_slice(),
+                        Payload {
+                            msg: &row.get::<_, Vec<u8>>(4)?,
+                            aad: config.as_bytes(),
+                        },
                     )
-                    .map_err(|_| anyhow::anyhow!("unwrap failed"))?;
-                c.key = String::from_utf8(
-                    cipher(&key)?
-                        .decrypt(
-                            Nonce::from_slice(&nonce),
-                            Payload {
-                                msg: &row.get::<_, Vec<u8>>(4)?,
-                                aad: config.as_bytes(),
-                            },
-                        )
-                        .map_err(|_| anyhow::anyhow!("open failed"))?,
-                )?;
-                out.push(c);
-            }
-            Ok(out)
-        })
+                    .map_err(|_| anyhow::anyhow!("open failed"))?,
+            )?;
+            out.push(c);
+        }
+        Ok(out)
     }
     pub fn chain(&self, role: &str) -> Result<Vec<Channel>> {
-        let names: Vec<String> = self.tx(|db| {
-            let chain: String =
-                db.query_row("SELECT chain FROM bindings WHERE role=?", [role], |r| {
-                    r.get(0)
-                })?;
-            Ok(serde_json::from_str(&chain)?)
-        })?;
-        let all = self.channels()?;
-        names
-            .iter()
-            .map(|name| {
-                all.iter()
-                    .find(|c| &c.name == name)
-                    .cloned()
-                    .context("missing channel")
-            })
-            .collect()
+        self.routes()?.chain(role)
     }
     pub fn issue(&self, policy: &V) -> Result<V> {
         let quota = policy["quota"].as_i64().unwrap_or(1000);
@@ -268,13 +350,14 @@ impl Vault {
                 && consumer.len() <= 128
                 && rpm > 0
                 && daily >= 0.
+                && (daily == 0. || daily >= 1e-9)
                 && models.len() <= 256,
             "invalid policy"
         );
         ensure!(quota > 0, "invalid quota");
         let key = format!("vk_lp_{}", hex::encode(random::<32>()?));
         let kid = id()?;
-        self.tx(|db| {
+        self.change(|db| {
             db.execute(
                 "INSERT INTO keys(id,digest,remaining) VALUES(?,?,?)",
                 params![kid, hash(&key), quota],
@@ -289,6 +372,7 @@ impl Vault {
     pub fn reserve(&self, key: &str, body: &V) -> Result<Ticket> {
         self.reserve_request(key, body, id()?, "test", &[])
     }
+    #[cfg(test)]
     pub fn reserve_request(
         &self,
         key: &str,
@@ -296,6 +380,24 @@ impl Vault {
         request: String,
         endpoint: &str,
         channels: &[Channel],
+    ) -> Result<Ticket> {
+        self.admit(
+            key,
+            body,
+            request,
+            endpoint,
+            &self.routes()?,
+            &mut channels.to_vec(),
+        )
+    }
+    pub fn admit(
+        &self,
+        key: &str,
+        body: &V,
+        request: String,
+        endpoint: &str,
+        routes: &Arc<Routes>,
+        channels: &mut Vec<Channel>,
     ) -> Result<Ticket> {
         let payload = body.to_string();
         let max_output = if endpoint.ends_with("embeddings") {
@@ -308,45 +410,108 @@ impl Vault {
                 .unwrap_or(4096)
                 .saturating_mul(body["n"].as_u64().unwrap_or(1).max(1))
         };
-        let ceiling = channels
-            .iter()
-            .map(|c| c.rates().ceiling(payload.len() as u64, max_output))
-            .fold(0., f64::max);
-        ensure!(ceiling.is_finite(), "invalid ceiling");
+        let input_bytes = payload.len();
+        let ceiling = |c: &Channel| c.rates().ceiling(input_bytes as u64, max_output);
         ensure!(key.starts_with("vk_lp_"), "invalid key");
 
-        let (models,consumer)=self.tx(|db|{
-            let kid:String=db.query_row(
-                "UPDATE keys SET remaining=remaining-1 WHERE digest=? AND remaining>0 RETURNING id",
-                [hash(key)],|r|r.get(0)).optional()?.context("key or quota")?;
-            let (consumer,allowed,rpm,daily):(String,String,i64,f64)=db.query_row("SELECT consumer,models,rpm,daily FROM policies WHERE keyid=?",[&kid],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?.unwrap_or(("local".into(),"[]".into(),0,0.));
-            let models:Vec<String>=serde_json::from_str(&allowed)?;
-            ensure!(body.is_null() || models.is_empty() || models.iter().any(|m| body["model"]==*m),"model denied");
-            if rpm > 0 {
-                let recent: i64 = db.query_row(
-                    "SELECT count(*) FROM ledger WHERE keyid=? AND started>unixepoch()-60",
-                    [&kid], |r| r.get(0))?;
-                ensure!(recent < rpm, "rate or budget");
+        let digest = hash(key);
+        let mut live = self.2.lock().ok().context("cache unavailable")?;
+        ensure!(Arc::ptr_eq(routes, &live.routes), "routing changed");
+        let Live {
+            keys, sample_bytes, ..
+        } = &mut *live;
+        let policy = keys.get_mut(&digest).context("invalid key")?;
+        let writer = self.3.sender.as_ref().context("read only")?;
+        let reject = |status: u16, reason: &str| {
+            let details = json!({"request_id":request,"endpoint":endpoint,"consumer":policy.consumer,"keyid":policy.id,"status":status,"rejected":true});
+            let _ = writer.try_send(Write::Reject {
+                request: request.clone(),
+                details: details.to_string(),
+            });
+            anyhow::anyhow!("{}", reason)
+        };
+        if policy.remaining <= 0 {
+            return Err(reject(429, "quota exhausted"));
+        }
+        if !body.is_null()
+            && !policy.models.is_empty()
+            && !policy.models.iter().any(|m| body["model"] == *m)
+        {
+            return Err(reject(403, "model denied"));
+        }
+        let at = now()?;
+        while policy.recent.front().is_some_and(|t| *t <= at - 60) {
+            policy.recent.pop_front();
+        }
+        if policy.rpm > 0 && policy.recent.len() >= policy.rpm as usize {
+            return Err(reject(429, "rate or budget"));
+        }
+        let day = at / 86400;
+        if day != policy.day {
+            policy.day = day;
+            policy.spent = 0;
+        }
+        let mut hold = 0;
+        if let Some(limit) = policy.limit {
+            let available = limit - policy.spent;
+            if available <= 0 {
+                return Err(reject(429, "rate or budget"));
             }
-            let hold = (ceiling * 1e9).ceil() as i64;
-            if daily > 0. {
-                let committed:i64=db.query_row(
-                    "SELECT coalesce(sum(CAST(round(1e9*coalesce(details->>'reserved',details->>'cost',0)) AS INTEGER)),0)
-                     FROM ledger WHERE keyid=? AND started>=unixepoch('now','start of day')",
-                    [&kid], |r| r.get(0))?;
-                let limit=(daily*1e9).round() as i64;
-                ensure!(committed<limit && hold<=limit-committed,"rate or budget");
+            if !channels.is_empty() {
+                channels.retain(|c| {
+                    let units = (ceiling(c) * 1e9).ceil();
+                    if !units.is_finite() || units > available as f64 {
+                        return false;
+                    }
+                    hold = hold.max(units as i64);
+                    true
+                });
+                if channels.is_empty() {
+                    return Err(reject(429, "rate or budget"));
+                }
             }
-            let pending=json!({"reserved":hold as f64/1e9,"request_id":request,"endpoint":endpoint,"consumer":consumer});
-            db.execute("INSERT INTO ledger VALUES(?,?,unixepoch(),?)",params![request,kid,pending.to_string()])?;
-            if !body.is_null(){db.execute("INSERT INTO samples SELECT id,expires,? FROM keys WHERE id=? AND expires>unixepoch()",params![payload,kid])?;}
-            Ok((models,consumer))
-        })?;
+        }
+        // Reserve both queue slots before charging. Ticket::drop never needs to wait for I/O.
+
+        let settlement = writer
+            .clone()
+            .try_reserve_owned()
+            .map_err(|_| anyhow::anyhow!("writer unavailable"))?;
+        let pending = json!({"reserved":hold as f64/1e9,"request_id":request,"endpoint":endpoint,"consumer":policy.consumer});
+        let sample = if !body.is_null() && policy.expires > at {
+            let permit = sample_bytes
+                .clone()
+                .try_acquire_many_owned(u32::try_from(input_bytes)?)
+                .map_err(|_| anyhow::anyhow!("writer unavailable"))?;
+            Some((policy.expires, payload, permit))
+        } else {
+            None
+        };
+        writer
+            .try_send(Write::Reserve {
+                key: policy.id.clone(),
+                request: request.clone(),
+                at,
+                details: pending.to_string(),
+                sample,
+            })
+            .map_err(|_| anyhow::anyhow!("writer unavailable"))?;
+        policy.remaining -= 1;
+        if policy.rpm > 0 {
+            policy.recent.push_back(at);
+        }
+        if policy.limit.is_some() {
+            policy.spent += hold;
+        }
         Ok(Ticket {
-            input_bytes: 0,
+            input_bytes,
             output_bytes: 0,
-            models,
-            consumer,
+            models: policy.models.clone(),
+            consumer: policy.consumer.clone(),
+            digest,
+            day,
+            hold,
+            settlement: Some(settlement),
             vault: self.clone(),
             request,
             endpoint: endpoint.into(),
@@ -380,7 +545,23 @@ impl Vault {
     }
     pub async fn acquire(&self, path: &str, id: &str, writer: &str) -> Result<()> {
         let (path, id, writer) = (path.to_owned(), id.to_owned(), writer.to_owned());
-        self.run(move |db| db.lease(&path, &id, &writer)).await
+        // If timeout drops the awaiting future, a late blocking grant must release itself.
+        struct Pending(Option<(Vault, String)>);
+        impl Drop for Pending {
+            fn drop(&mut self) {
+                if let Some((vault, id)) = self.0.take() {
+                    let _ = vault.release(&id);
+                }
+            }
+        }
+        let mut grant = self
+            .run(move |db| {
+                db.lease(&path, &id, &writer)?;
+                Ok(Pending(Some((db.clone(), id))))
+            })
+            .await?;
+        grant.0 = None;
+        Ok(())
     }
     pub async fn relinquish(&self, id: &str) -> Result<()> {
         let id = id.to_owned();
@@ -394,6 +575,10 @@ impl Vault {
     }
 }
 pub struct Ticket {
+    digest: String,
+    day: i64,
+    hold: i64,
+    settlement: Option<OwnedPermit<Write>>,
     pub input_bytes: usize,
     pub output_bytes: usize,
     pub models: Vec<String>,
@@ -457,26 +642,21 @@ impl Drop for Ticket {
             if !self.finished && m.status <= 200 {
                 v["status"] = json!(499);
             }
-            let vault = self.vault.clone();
-            let request = self.request.clone();
-            let settle = move || {
-                if vault
-                    .tx(|db| {
-                        db.execute(
-                            "UPDATE ledger SET details=? WHERE id=?",
-                            params![v.to_string(), request],
-                        )?;
-                        Ok(())
-                    })
-                    .is_err()
+            let cost = (v["cost"].as_f64().unwrap_or_default() * 1e9).round() as i64;
+            let details = v.to_string();
+            if let Ok(mut live) = self.vault.2.lock() {
+                if let Some(key) = live.keys.get_mut(&self.digest)
+                    && key.day == self.day
+                    && key.limit.is_some()
                 {
-                    eprintln!("ledger write failed");
+                    key.spent = key.spent.saturating_sub(self.hold).saturating_add(cost);
                 }
-            };
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                handle.spawn_blocking(settle);
-            } else {
-                settle();
+                if let Some(permit) = self.settlement.take() {
+                    permit.send(Write::Settle {
+                        request: std::mem::take(&mut self.request),
+                        details,
+                    });
+                }
             }
         }
     }

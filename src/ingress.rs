@@ -70,15 +70,20 @@ fn prepare(
     body: V,
     request: String,
 ) -> Result<Prepared, Code> {
-    let mut all = h.db.channels().map_err(|_| Code::INTERNAL_SERVER_ERROR)?;
-    all.retain(Channel::api);
-    let aliases = h
-        .db
-        .rows("SELECT json_object('name',substr(role,7)) FROM bindings WHERE role LIKE 'alias:%'")
-        .map_err(|_| Code::INTERNAL_SERVER_ERROR)?;
+    let routes = h.db.routes().map_err(|_| Code::INTERNAL_SERVER_ERROR)?;
+    let all: Vec<_> = routes
+        .channels
+        .iter()
+        .filter(|c| c.api())
+        .cloned()
+        .collect();
+    let aliases = routes
+        .bindings
+        .keys()
+        .filter_map(|r| r.strip_prefix("alias:"));
     let endpoint = uri.path();
-    let reserve = |channels: &[Channel]| {
-        h.db.reserve_request(
+    let reserve = |channels: &mut Vec<Channel>| {
+        h.db.admit(
             headers
                 .get("x-api-key")
                 .and_then(|s| s.to_str().ok())
@@ -86,23 +91,25 @@ fn prepare(
             &body,
             request,
             endpoint,
+            &routes,
             channels,
         )
         .map_err(|e| match e.to_string().as_str() {
             "model denied" => Code::FORBIDDEN,
-            "rate or budget" => Code::TOO_MANY_REQUESTS,
+            "routing changed" | "writer unavailable" => Code::SERVICE_UNAVAILABLE,
+            "quota exhausted" | "rate or budget" => Code::TOO_MANY_REQUESTS,
             _ => Code::UNAUTHORIZED,
         })
     };
     if uri.path() == "/v1/models" {
-        let mut ticket = reserve(&[])?;
+        let mut ticket = reserve(&mut Vec::new())?;
         let mut names = vec!["libraport/judge".to_owned(), "libraport/auto".into()];
         names.extend(
             ROLES
                 .iter()
                 .map(|r| format!("libraport/{}", r.to_lowercase())),
         );
-        names.extend(aliases.iter().map(|a| field(a, "name").to_owned()));
+        names.extend(aliases.map(str::to_owned));
         for c in all {
             names.extend(c.models);
         }
@@ -116,11 +123,15 @@ fn prepare(
         return Ok(Prepared::Models(Json(json!({"object":"list","data":names.into_iter().map(|id|json!({"id":id,"object":"model","owned_by":"libraport"})).collect::<Vec<_>>()})).into_response()));
     }
     let model = body["model"].as_str().ok_or(Code::BAD_REQUEST)?;
-    let channels = match model {
-        name if aliases.iter().any(|a| a["name"] == name) => {
-            h.db.chain(&format!("alias:{name}"))
-                .map_err(|_| Code::SERVICE_UNAVAILABLE)?
-        }
+    let route = if model == "libraport/auto" {
+        model.to_owned()
+    } else {
+        format!("alias:{model}")
+    };
+    let mut channels = match model {
+        _ if routes.bindings.contains_key(&route) => routes
+            .chain(&route)
+            .map_err(|_| Code::SERVICE_UNAVAILABLE)?,
         name if ROLES
             .iter()
             .any(|r| name == format!("libraport/{}", r.to_lowercase())) =>
@@ -129,7 +140,8 @@ fn prepare(
                 .iter()
                 .find(|r| name.ends_with(&r.to_lowercase()))
                 .ok_or(Code::BAD_REQUEST)?;
-            h.db.chain(role)
+            routes
+                .chain(role)
                 .map_err(|_| Code::SERVICE_UNAVAILABLE)?
                 .into_iter()
                 .filter(Channel::api)
@@ -145,7 +157,13 @@ fn prepare(
             })
             .collect(),
     };
-    let ticket = reserve(&channels)?;
+    if endpoint.ends_with("embeddings") {
+        channels.retain(|c| c.kind != "anthropic");
+    }
+    if let Some(strategy) = routes.strategies.get(&route) {
+        h.pool.order(&mut channels, strategy);
+    }
+    let ticket = reserve(&mut channels)?;
     Ok::<_, Code>(Prepared::Call(ticket, channels, body))
 }
 async fn gateway(
@@ -163,39 +181,39 @@ async fn gateway(
         .to_str()
         .map_err(|_| Code::INTERNAL_SERVER_ERROR)?
         .to_owned();
-    let gateway_hub = h.clone();
-    let target = uri.clone();
-    let ready =
-        tokio::task::spawn_blocking(move || prepare(gateway_hub, headers, target, body, request))
-            .await
-            .map_err(|_| Code::INTERNAL_SERVER_ERROR)??;
+    let ready = prepare(h.clone(), headers, uri.clone(), body, request)?;
     let (mut ticket, channels, body) = match ready {
         Prepared::Models(response) => return Ok(response),
         Prepared::Call(t, c, b) => (t, c, b),
     };
     let embedding = uri.path().ends_with("embeddings");
     let stream = !embedding && body["stream"] == true;
-    ticket.input_bytes = body.to_string().len();
     let protocol = match uri.path() {
         "/v1/messages" => transport::Protocol::Messages,
         "/v1/responses" => transport::Protocol::Responses,
         "/v1/embeddings" => transport::Protocol::Embeddings,
         _ => transport::Protocol::Chat,
     };
-    let mut upstream = h
-        .pool
-        .start(&h.http, channels, body, protocol, ticket.stats.clone())
-        .await
-        .map_err(|s| {
-            if let Ok(mut m) = ticket.stats.lock() {
-                m.status = s;
-            }
-            Code::from_u16(s).unwrap_or(Code::BAD_GATEWAY)
-        })?;
+    let mut stopping = h.stopping.subscribe();
+    let mut upstream = tokio::select! {
+        _=stopping.wait_for(|v|*v)=>return Err(Code::SERVICE_UNAVAILABLE),
+        result=h.pool.start(&h.http,channels,body,protocol,ticket.stats.clone())=>result
+    }
+    .map_err(|s| {
+        if let Ok(mut m) = ticket.stats.lock() {
+            m.status = s;
+        }
+        Code::from_u16(s).unwrap_or(Code::BAD_GATEWAY)
+    })?;
     let active = stream.then(|| crate::metrics::Active::new(h.active.clone()));
     let data = async_stream::stream! {
         let _active=active;
-        while let Some(frame)=upstream.next().await {
+        loop {
+            let frame=tokio::select!{
+                _=stopping.wait_for(|v|*v)=>return,
+                next=upstream.next()=>next
+            };
+            let Some(frame)=frame else {break};
             match frame {
                 Ok(s)=>{
                     ticket.output_bytes+=s.len();
@@ -286,9 +304,34 @@ async fn operation(h: &Hub, op: &str, v: V) -> Result<V> {
                 }
             }
             probe(h, &mut c).await?;
-            db.run(move |db| db.save(&c)).await?;
+            let name = c.name.clone();
+            if db.run(move |db| db.save(&c)).await? {
+                h.pool.reset(&name);
+            }
         }
         "bind" | "alias" => {
+            let strategy = v.get("strategy").cloned().unwrap_or(json!("priority"));
+            ensure!(
+                matches!(
+                    strategy.as_str(),
+                    Some("priority" | "lowest_ttft" | "lowest_cost")
+                ),
+                "strategy"
+            );
+            if op == "alias" && id == "libraport/auto" {
+                ensure!(v.get("chain").is_none(), "auto uses all channels");
+                db.run(move |db| {
+                    db.change(|tx| {
+                        tx.execute(
+                            "INSERT OR REPLACE INTO strategies VALUES('libraport/auto',?)",
+                            [strategy.as_str()],
+                        )?;
+                        Ok(())
+                    })
+                })
+                .await?;
+                return Ok(json!({"ok":true}));
+            }
             let alias = format!("alias:{id}");
             let role = if op == "alias" {
                 ensure!(
@@ -322,7 +365,7 @@ async fn operation(h: &Hub, op: &str, v: V) -> Result<V> {
             }
             let role = role.to_owned();
             db.run(move |db| {
-                db.tx(|tx| {
+                db.change(|tx| {
                     for name in names {
                         let present: bool = tx.query_row(
                             "SELECT EXISTS(SELECT 1 FROM channels WHERE name=?)",
@@ -335,6 +378,12 @@ async fn operation(h: &Hub, op: &str, v: V) -> Result<V> {
                         "INSERT OR REPLACE INTO bindings VALUES(?,?)",
                         [&role, &v["chain"].to_string()],
                     )?;
+                    if role.starts_with("alias:") {
+                        tx.execute(
+                            "INSERT OR REPLACE INTO strategies VALUES(?,?)",
+                            rusqlite::params![role, strategy.as_str()],
+                        )?;
+                    }
                     Ok(())
                 })
             })
@@ -354,53 +403,76 @@ async fn operation(h: &Hub, op: &str, v: V) -> Result<V> {
 fn local_operation(h: &Hub, op: &str, v: V) -> Result<V> {
     let id = field(&v, "id");
     let db = &h.db;
-    match op{
-        "unalias"=>db.tx(|tx|{tx.execute("DELETE FROM bindings WHERE role=?",[format!("alias:{id}")])?;Ok(())})?,
-        "state"=>{
-            let channels=db.rows("SELECT config FROM channels ORDER BY rowid")?;
-            let mut health=h.pool.health();
+    match op {
+        "unalias" => db.change(|tx| {
+            tx.execute("DELETE FROM bindings WHERE role=?", [format!("alias:{id}")])?;
+            Ok(())
+        })?,
+        "state" => {
+            let channels = db.rows("SELECT config FROM channels ORDER BY rowid")?;
+            let mut health = h.pool.health();
             for channel in &channels {
-                let name=field(channel,"name");
-                if health[name].is_null(){health[name]=json!({"state":"healthy","ttft_ms":null,"seconds":0});}
+                let name = field(channel, "name");
+                if health[name].is_null() {
+                    health[name] = json!({"state":"healthy","ttft_ms":null,"seconds":0});
+                }
             }
-            let cooldowns=channels.iter().map(|c|{
-                let name=field(c,"name");
-                (name.to_owned(),health[name]["seconds"].clone())
-            }).collect::<serde_json::Map<_,_>>();
+            let cooldowns = channels
+                .iter()
+                .map(|c| {
+                    let name = field(c, "name");
+                    (name.to_owned(), health[name]["seconds"].clone())
+                })
+                .collect::<serde_json::Map<_, _>>();
             return Ok(json!({
-            "channels":channels,"cooldowns":cooldowns,
-            "roles":db.rows("SELECT json_object('role',role,'chain',json(chain)) FROM bindings WHERE role NOT LIKE 'alias:%'")?,
-            "aliases":db.rows("SELECT json_object('name',substr(role,7),'chain',json(chain)) FROM bindings WHERE role LIKE 'alias:%'")?,
-            "samples":db.rows("SELECT json_object('id',rowid,'keyid',keyid,'expires',expires,'ttl',expires-unixepoch(),'prompt',substr(prompt,1,16384),'truncated',length(prompt)>16384) FROM samples WHERE expires>unixepoch() ORDER BY rowid DESC LIMIT 50")?,
-            "keys":db.rows("SELECT json_object('id',id,'remaining',remaining,'expires',expires,'consumer',coalesce(consumer,'local'),'models',json(coalesce(models,'[]')),'rpm',rpm,'daily',daily) FROM keys LEFT JOIN policies ON keyid=id")?,
-            "health":health,"threads":h.list()?,"leases":leases(h)?,
-            "ledger":db.rows("SELECT json_set(details,'$.started',started,'$.request_id',id) FROM billing ORDER BY seq DESC LIMIT 50")?,
-            "binary":std::env::current_exe()?,"workspace":std::env::current_dir()?
-        }))},
-        "delete"=>db.tx(|tx|{
+                "channels":channels,"cooldowns":cooldowns,
+                "roles":db.rows("SELECT json_object('role',role,'chain',json(chain)) FROM bindings WHERE role NOT LIKE 'alias:%'")?,
+                "auto_strategy":db.routes()?.strategies.get("libraport/auto").map(String::as_str).unwrap_or("priority"),
+                "aliases":db.rows("SELECT json_object('name',substr(role,7),'chain',json(chain),'strategy',coalesce(strategy,'priority')) FROM bindings LEFT JOIN strategies USING(role) WHERE role LIKE 'alias:%'")?,
+                "samples":db.rows("SELECT json_object('id',rowid,'keyid',keyid,'expires',expires,'ttl',expires-unixepoch(),'prompt',substr(prompt,1,16384),'truncated',length(prompt)>16384) FROM samples WHERE expires>unixepoch() ORDER BY rowid DESC LIMIT 50")?,
+                "keys":db.rows("SELECT json_object('id',id,'remaining',remaining,'expires',expires,'consumer',coalesce(consumer,'local'),'models',json(coalesce(models,'[]')),'rpm',rpm,'daily',daily) FROM keys LEFT JOIN policies ON keyid=id")?,
+                "health":health,"threads":h.list()?,"leases":leases(h)?,
+                "ledger":db.rows("SELECT json_set(details,'$.started',started,'$.request_id',id) FROM billing ORDER BY seq DESC LIMIT 50")?,
+                "binary":std::env::current_exe()?,"workspace":std::env::current_dir()?
+            }));
+        }
+        "delete" => {
+            db.change(|tx|{
             tx.execute("DELETE FROM bindings WHERE EXISTS(SELECT 1 FROM json_each(bindings.chain) WHERE value=?)",[id])?;
             tx.execute("DELETE FROM channels WHERE name=?",[id])?;
             Ok(())
-        })?,
-        "issue"=>return db.issue(&v),
-        "revoke"=>db.tx(|tx|{
-            tx.execute("DELETE FROM keys WHERE id=?",[id])?;
+        })?;
+            h.pool.reset(id);
+        }
+        "issue" => return db.issue(&v),
+        "revoke" => db.change(|tx| {
+            tx.execute("DELETE FROM keys WHERE id=?", [id])?;
             Ok(())
         })?,
-        "sample"=>db.tx(|tx|{
-            let seconds=v["seconds"].as_u64().unwrap_or_default().min(900);
-            tx.execute("UPDATE keys SET expires=unixepoch()+? WHERE id=?",rusqlite::params![seconds,id])?;
-            if seconds==0{tx.execute("DELETE FROM samples WHERE keyid=?",[id])?;}
+        "sample" => db.change(|tx| {
+            let seconds = v["seconds"].as_u64().unwrap_or_default().min(900);
+            tx.execute(
+                "UPDATE keys SET expires=unixepoch()+? WHERE id=?",
+                rusqlite::params![seconds, id],
+            )?;
+            if seconds == 0 {
+                tx.execute("DELETE FROM samples WHERE keyid=?", [id])?;
+            }
             Ok(())
         })?,
 
-        "clear"=>{
-            let mut rooms=h.rooms()?;
-            ensure!(rooms.get(id).is_none_or(|r|!r.isolated&&!r.resolving&&matches!(r.state.as_str(),"Done"|"NeedsHuman")),"running");
+        "clear" => {
+            let mut rooms = h.rooms()?;
+            ensure!(
+                rooms.get(id).is_none_or(|r| !r.isolated
+                    && !r.resolving
+                    && matches!(r.state.as_str(), "Done" | "NeedsHuman")),
+                "running"
+            );
             db.tx(|tx|{tx.execute("INSERT INTO events(thread,at,meta) VALUES(?,unixepoch(),json_object('kind','cleared'))",[id])?;Ok(())})?;
             rooms.remove(id);
         }
-        _=>return tool(h,op,v)
+        _ => return tool(h, op, v),
     }
     Ok(json!({"ok":true}))
 }
@@ -494,7 +566,7 @@ fn rpc(h: &Hub, v: V) -> Result<V> {
             if let Ok(mut clients) = h.clients.lock() {
                 clients.insert(name.into(), Instant::now());
             }
-            json!({"protocolVersion":p["protocolVersion"].as_str().unwrap_or("2025-03-26"),"capabilities":{"tools":{}},"serverInfo":{"name":"libraport","version":"0.3.0"}})
+            json!({"protocolVersion":p["protocolVersion"].as_str().unwrap_or("2025-03-26"),"capabilities":{"tools":{}},"serverInfo":{"name":"libraport","version":"0.5.0"}})
         }
         "ping" => json!({}),
         "tools/list" => {
@@ -536,6 +608,7 @@ async fn events(State(h): State<Hub>, headers: HeaderMap, uri: axum::http::Uri) 
     if !authorized(&headers) {
         return Code::FORBIDDEN.into_response();
     }
+    let mut stopping = h.stopping.subscribe();
     let mut changes = h.changed.subscribe();
     let thread = uri
         .path()
@@ -554,7 +627,11 @@ async fn events(State(h): State<Hub>, headers: HeaderMap, uri: axum::http::Uri) 
                     yield Ok::<_,std::convert::Infallible>(Event::default().data(json!(rows).to_string()));
                 }
             }
-            match changes.recv().await {
+            let change=tokio::select! {
+                _=stopping.wait_for(|v|*v)=>break,
+                next=changes.recv()=>next
+            };
+            match change {
                 Ok(id) if thread.is_none()=>{
                     let msg=json!({"jsonrpc":"2.0","method":"notifications/libraport/thread_changed","params":{"thread":id}});
                     yield Ok(Event::default().data(msg.to_string()));
@@ -579,10 +656,7 @@ pub fn router(h: Hub) -> Router {
             "/v1/{*unknown}",
             axum::routing::any(|| async { Code::NOT_FOUND }),
         )
-        .layer(axum::middleware::from_fn_with_state(
-            h.clone(),
-            crate::metrics::trace,
-        ))
+        .layer(axum::middleware::from_fn(crate::metrics::trace))
         .route("/metrics", get(crate::metrics::scrape))
         .route("/api/admin/{op}", post(admin))
         .route("/api/admin/events/{id}", get(events))
@@ -667,4 +741,96 @@ mod tests {
         assert_eq!(cleared.list()?, json!([]));
         Ok(())
     }
+}
+
+#[tokio::test]
+async fn v05_refresh_routes_and_keys() -> Result<()> {
+    let h = Hub::new(crate::vault::Vault::open(std::path::Path::new(":memory:"))?)?;
+    let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}", socket.local_addr()?);
+    let app = Router::new()
+        .route(
+            "/models",
+            get(|| async { Json(json!({"data":[{"id":"mock"}]})) }),
+        )
+        .route(
+            "/chat/completions",
+            post(|| async { Json(json!({"choices":[{"message":{"content":"ok"}}]})) }),
+        );
+    tokio::spawn(async move { axum::serve(socket, app).await });
+    let mut first = Vec::new();
+    for key in ["first", "rotated"] {
+        operation(
+            &h,
+            "save",
+            json!({"kind":"openai","name":"a","model":"mock","url":url,"key":key}),
+        )
+        .await?;
+        assert_eq!(h.db.channels()?[0].key, key);
+        if key == "first" {
+            first = h.db.channels()?;
+        }
+    }
+    let stale = h
+        .pool
+        .start(
+            &h.http,
+            first,
+            json!({"messages":[]}),
+            transport::Protocol::Chat,
+            transport::Stats::default(),
+        )
+        .await;
+    assert!(matches!(stale, Err(503)));
+    assert!(h.pool.health()["a"].is_null());
+    let retained = h.db.channels()?;
+    operation(
+        &h,
+        "save",
+        json!({"kind":"openai","name":"a","model":"mock","url":url}),
+    )
+    .await?;
+    assert!(
+        h.pool
+            .start(
+                &h.http,
+                retained,
+                json!({"messages":[]}),
+                transport::Protocol::Chat,
+                transport::Stats::default()
+            )
+            .await
+            .is_ok()
+    );
+
+    operation(
+        &h,
+        "alias",
+        json!({"id":"group","chain":["a"],"strategy":"lowest_cost"}),
+    )
+    .await?;
+    operation(
+        &h,
+        "alias",
+        json!({"id":"libraport/auto","strategy":"lowest_ttft"}),
+    )
+    .await?;
+    let state = operation(&h, "state", json!({})).await?;
+    assert_eq!(state["auto_strategy"], "lowest_ttft");
+    assert_eq!(state["aliases"][0]["strategy"], "lowest_cost");
+    assert!(!state.to_string().contains("rotated"));
+    let issued = h.db.issue(&json!({}))?;
+    let key = field(&issued, "key");
+    operation(&h, "sample", json!({"id":issued["id"],"seconds":60})).await?;
+    let ticket = h.db.reserve(key, &json!({"model":"group"}))?;
+    assert_eq!(h.db.rows("SELECT prompt FROM samples")?.len(), 1);
+    operation(&h, "revoke", issued.clone()).await?;
+    assert!(h.db.reserve(key, &V::Null).is_err());
+    drop(ticket);
+    assert!(h.db.rows("SELECT prompt FROM samples")?.is_empty());
+    operation(&h, "delete", json!({"id":"a"})).await?;
+    assert!(h.db.channels()?.is_empty());
+    assert!(h.db.chain("alias:group").is_err());
+    assert!(!h.db.routes()?.strategies.contains_key("alias:group"));
+    Ok(())
 }

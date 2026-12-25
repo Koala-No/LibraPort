@@ -184,9 +184,10 @@ async fn v03_trace_schema_and_repair() -> Result<()> {
         url: upstream,
         model: "mock".into(),
         key: "dummy".into(),
+        output_price: Some(10_000.),
         ..Default::default()
     })?;
-    hub.db.tx(|tx| {
+    hub.db.change(|tx| {
         tx.execute("INSERT INTO bindings VALUES('Judge','[\"local\"]')", [])?;
         Ok(())
     })?;
@@ -285,5 +286,113 @@ async fn v03_trace_schema_and_repair() -> Result<()> {
             && text.contains("libraport_circuit_state")
             && text.contains("libraport_active_sse 0")
     );
+    Ok(())
+}
+
+#[test]
+fn v05_quota_flush_restart() -> Result<()> {
+    let dir = std::env::temp_dir().join(crate::vault::id()?);
+    std::fs::create_dir(&dir)?;
+    let path = dir.join("test.db");
+    let db = Vault::open(&path)?;
+    let tiny = db.issue(&json!({}))?;
+    db.tx(|tx| {
+        tx.execute("UPDATE policies SET daily=1e-12", [])?;
+        tx.execute_batch(
+            "DROP TRIGGER remove_strategy; DROP TABLE strategies; PRAGMA user_version=3;",
+        )?;
+        Ok(())
+    })?;
+    drop(db);
+    let db = Vault::open(&path)?;
+    db.tx(|tx| {
+        assert_eq!(
+            tx.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?,
+            4
+        );
+        Ok(())
+    })?;
+    assert!(db.reserve(field(&tiny, "key"), &V::Null).is_err());
+    let mut keys = Vec::new();
+    for policy in [
+        json!({"quota":4}),
+        json!({"rpm":4}),
+        json!({"daily":0.0045}),
+    ] {
+        let issued = db.issue(&policy)?;
+        let key = field(&issued, "key").to_owned();
+        let channel = crate::transport::Channel {
+            output_price: Some(1.),
+            ..Default::default()
+        };
+        let reserve = || {
+            db.reserve_request(
+                &key,
+                &json!({"max_tokens":1000}),
+                crate::vault::id()?,
+                "/v1/chat/completions",
+                std::slice::from_ref(&channel),
+            )
+        };
+        let mut tickets = std::thread::scope(|scope| {
+            let jobs: Vec<_> = (0..16).map(|_| scope.spawn(reserve)).collect();
+            jobs.into_iter()
+                .filter_map(|job| job.join().unwrap().ok())
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(tickets.len(), 4);
+        for ticket in &mut tickets {
+            let mut stats = ticket.stats.lock().unwrap();
+            stats.rates = channel.rates();
+            stats.usage = json!({"completion_tokens":1000});
+            stats.status = 200;
+            ticket.finished = true;
+        }
+        drop(tickets);
+        assert!(reserve().is_err());
+        keys.push(key);
+    }
+    db.flush()?;
+    assert_eq!(
+        db.rows("SELECT details FROM ledger WHERE details->>'status'=200")?
+            .len(),
+        12
+    );
+    db.tx(|tx|{
+        tx.execute("INSERT INTO ledger VALUES('interrupted','other',unixepoch(),json_object('reserved',0.2))",[])?;
+        Ok(())
+    })?;
+    drop(db);
+    let hub = Hub::new(Vault::open(&path)?)?;
+    hub.recover()?;
+    for key in keys {
+        assert!(
+            hub.db
+                .reserve_request(
+                    &key,
+                    &json!({"max_tokens":1000}),
+                    crate::vault::id()?,
+                    "/v1/chat/completions",
+                    &[crate::transport::Channel {
+                        output_price: Some(1.),
+                        ..Default::default()
+                    }]
+                )
+                .is_err()
+        );
+    }
+    assert_eq!(
+        hub.db
+            .rows("SELECT details FROM ledger WHERE id='interrupted'")?[0]["status"],
+        499
+    );
+    assert_eq!(
+        hub.db
+            .rows("SELECT meta FROM events WHERE meta->>'kind'='billing' AND meta->>'owner' IS NOT NULL")?
+            .len(),
+        26
+    );
+    drop(hub);
+    std::fs::remove_dir_all(dir)?;
     Ok(())
 }

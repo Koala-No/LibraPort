@@ -9,7 +9,7 @@ use axum::{
     middleware::Next,
     response::{IntoResponse, Response},
 };
-use serde_json::json;
+
 use std::{
     fmt::Write,
     sync::{
@@ -31,46 +31,24 @@ impl Drop for Active {
     }
 }
 
-pub async fn trace(
-    State(h): State<Hub>,
-    mut request: Request,
-    next: Next,
-) -> Result<Response, StatusCode> {
+// Count rejected HTTP traffic without storing a row per unauthenticated request.
+static HTTP_ERRORS: [AtomicUsize; 200] = [const { AtomicUsize::new(0) }; 200];
+
+pub async fn trace(mut request: Request, next: Next) -> Result<Response, StatusCode> {
     let id = vault::id().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let header =
         axum::http::HeaderValue::from_str(&id).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     request
         .headers_mut()
         .insert("x-libraport-request-id", header.clone());
-    let endpoint = request
-        .extensions()
-        .get::<axum::extract::MatchedPath>()
-        .map(|path| path.as_str().to_owned())
-        .unwrap_or_else(|| "/v1/unknown".into());
     let mut response = next.run(request).await;
+    let status = response.status().as_u16();
+    if (400..600).contains(&status) {
+        HTTP_ERRORS[usize::from(status - 400)].fetch_add(1, Ordering::Relaxed);
+    }
     response
         .headers_mut()
         .insert("x-libraport-request-id", header);
-    if !response.status().is_success() {
-        // Extractor and policy failures have no Ticket. Do not replace an upstream attempt.
-        let details =
-            json!({"request_id":id,"endpoint":endpoint,"status":response.status().as_u16()});
-        if h.db
-            .run(move |db| {
-                db.tx(|tx| {
-                    tx.execute(
-                        "INSERT OR IGNORE INTO ledger VALUES(?,NULL,unixepoch(),?)",
-                        [id, details.to_string()],
-                    )?;
-                    Ok(())
-                })
-            })
-            .await
-            .is_err()
-        {
-            eprintln!("request accounting failed")
-        }
-    }
     Ok(response)
 }
 fn escape(s: &str) -> String {
@@ -86,6 +64,11 @@ pub async fn scrape(State(h): State<Hub>, headers: HeaderMap) -> Result<Response
     let pool = h.pool.clone();
     let text=h.db.run(move|db|{
         let mut out=String::from("# TYPE libraport_requests_total counter\n");
+        writeln!(out,"# TYPE libraport_http_errors_total counter")?;
+        for (index,counter) in HTTP_ERRORS.iter().enumerate() {
+            let n=counter.load(Ordering::Relaxed);
+            if n>0 {writeln!(out,r#"libraport_http_errors_total{{status="{}"}} {}"#,400+index,n)?;}
+        }
         let rows=db.rows("SELECT json_object('endpoint',coalesce(details->>'endpoint','legacy'),'status',details->>'status','channel',coalesce(details->>'channel',''),'count',count(*),'cost',sum(coalesce(details->>'cost',0)),'hops',sum(coalesce(details->>'hops',0)),
         'tokens',sum(coalesce(details->>'$.billing.tokens[0]',0)+coalesce(details->>'$.billing.tokens[1]',0)+coalesce(details->>'$.billing.tokens[2]',0)+coalesce(details->>'$.billing.tokens[3]',0)))
         FROM ledger WHERE details->>'status' IS NOT NULL GROUP BY details->>'endpoint',details->>'status',details->>'channel'")?;

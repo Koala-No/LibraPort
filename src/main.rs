@@ -12,7 +12,25 @@ mod vault;
 mod wire;
 mod worktree;
 use anyhow::{Context, Result, ensure};
+use axum::{response::IntoResponse, serve::ListenerExt};
 use room::Hub;
+static ASSETS: &[(&str, &str, &[u8])] = include!(concat!(env!("OUT_DIR"), "/assets.rs"));
+
+async fn embedded(uri: axum::http::Uri) -> axum::response::Response {
+    let path = uri.path();
+    let file = ASSETS.iter().find(|a| a.0 == path).or_else(|| {
+        if path.starts_with("/assets/") || path.starts_with("/brand/") {
+            return None;
+        }
+        ASSETS.iter().find(|a| a.0 == "/index.html")
+    });
+    match file {
+        Some((_, mime, bytes)) => {
+            ([(axum::http::header::CONTENT_TYPE, *mime)], *bytes).into_response()
+        }
+        None => axum::http::StatusCode::NOT_FOUND.into_response(),
+    }
+}
 use serde_json::{Value as V, json};
 use std::{
     path::{Path, PathBuf},
@@ -88,8 +106,19 @@ async fn doctor(path: &Path, address: &str, as_json: bool) -> Result<()> {
     }
     Ok(())
 }
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
+    let runtime = tokio::runtime::Runtime::new()?;
+    let mut server = None;
+    let result = runtime.block_on(run(&mut server));
+    // Abort slow HTTP connections and drop their tickets before the final barrier.
+    drop(runtime);
+    if let Some((ledger, _lock)) = server {
+        ledger.flush()?;
+    }
+    result
+}
+
+async fn run(server: &mut Option<(vault::Vault, std::fs::File)>) -> Result<()> {
     if std::env::args().nth(1).as_deref() == Some("mock-worker") {
         let mut task = Vec::new();
         tokio::io::stdin()
@@ -128,7 +157,7 @@ async fn main() -> Result<()> {
         }
         Some("serve") => {}
         _ => {
-            println!("libraport 0.3.0\nserve | mcp | doctor [--json]");
+            println!("libraport 0.5.0\nserve | mcp | doctor [--json]");
             return Ok(());
         }
     }
@@ -149,6 +178,7 @@ async fn main() -> Result<()> {
     })
     .await??;
     worktree::recover(&h).await?;
+    *server = Some((db.clone(), guard));
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(Duration::from_secs(1)).await;
@@ -162,11 +192,34 @@ async fn main() -> Result<()> {
                 .await;
         }
     });
-    let web = PathBuf::from(std::env::var_os("LIBRAPORT_WEB").unwrap_or_else(|| "web/dist".into()));
-    let app = ingress::router(h)
-        .fallback_service(ServeDir::new(&web).fallback(ServeFile::new(web.join("index.html"))));
-    println!("LibraPort · 枢衡 v0.3.0 http://{address}");
-    tokio::select! {r=axum::serve(listener,app).into_future()=>r?,_=shutdown()=>{}}
+    let stopping = h.stopping.clone();
+    let app = ingress::router(h);
+    let web = std::env::var_os("LIBRAPORT_WEB").map(PathBuf::from);
+    let app = if let Some(path) =
+        web.or_else(|| ASSETS.is_empty().then(|| PathBuf::from("web/dist")))
+    {
+        app.fallback_service(ServeDir::new(&path).fallback(ServeFile::new(path.join("index.html"))))
+    } else {
+        app.fallback(axum::routing::get(embedded))
+    };
+    println!("LibraPort · 枢衡 v0.5.0 http://{address}");
+    let listener = listener.tap_io(|socket| {
+        let _ = socket.set_nodelay(true);
+    });
+    let mut draining = stopping.subscribe();
+    let served = axum::serve(listener, app)
+        .with_graceful_shutdown(async move {
+            shutdown().await;
+            stopping.send_replace(true);
+        })
+        .into_future();
+    tokio::select! {
+        result=served=>result?,
+        _=async {
+            let _=draining.wait_for(|v|*v).await;
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }=>{}
+    }
     Ok(())
 }
 async fn shutdown() {

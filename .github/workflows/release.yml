@@ -1,0 +1,84 @@
+name: Release binaries
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    strategy:
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+    runs-on: ${{ matrix.os }}
+    env:
+      TARGET: ${{ matrix.target }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.28.2
+      - run: pnpm --dir web install --frozen-lockfile
+      - run: pnpm --dir web build
+      - shell: bash
+        run: |
+          test -s web/dist/index.html
+          test "$TAG" = "v$(node -p "require('./web/package.json').version")"
+          cargo build --locked --release --bin libraport --target "$TARGET"
+          mkdir artifacts
+      - name: Verify embedded console outside the checkout
+        shell: pwsh
+        run: |
+          $exe = if ($IsWindows) { "libraport.exe" } else { "libraport" }
+          $env:LIBRAPORT_BIND = "127.0.0.1:18787"
+          $env:LIBRAPORT_DATA_DIR = Join-Path $env:RUNNER_TEMP "smoke"
+          $bin = (Resolve-Path "target/$env:TARGET/release/$exe").Path
+          $server = Start-Process $bin serve -WorkingDirectory $env:RUNNER_TEMP -PassThru
+          try {
+            for ($attempt = 0; $attempt -lt 40; $attempt++) {
+              if ($server.HasExited) { throw "Service exited early" }
+              try { $page = Invoke-WebRequest "http://127.0.0.1:18787/" -TimeoutSec 2; break }
+              catch { Start-Sleep -Milliseconds 250 }
+            }
+            if (!$page -or $page.Content -notmatch "/assets/") { throw "Missing embedded UI" }
+          } finally {
+            if (!$server.HasExited) { Stop-Process -Id $server.Id }
+          }
+      - if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Compress-Archive -Path "target/$env:TARGET/release/libraport.exe",start.cmd,LICENSE -DestinationPath "artifacts/libraport-$env:TAG-$env:TARGET.zip"
+      - if: runner.os == 'Linux'
+        run: tar czf "artifacts/libraport-$TAG-$TARGET.tar.gz" LICENSE -C "target/$TARGET/release" libraport
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: artifacts/*
+          if-no-files-found: error
+
+  publish:
+    needs: package
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - working-directory: artifacts
+        run: sha256sum *.zip *.tar.gz > SHA256SUMS.txt
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/*
+          fail_on_unmatched_files: true
+          generate_release_notes: true
