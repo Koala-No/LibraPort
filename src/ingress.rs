@@ -305,8 +305,9 @@ async fn operation(h: &Hub, op: &str, v: V) -> Result<V> {
             }
             probe(h, &mut c).await?;
             let name = c.name.clone();
-            db.run(move |db| db.save(&c)).await?;
-            h.pool.reset(&name);
+            if db.run(move |db| db.save(&c)).await? {
+                h.pool.reset(&name);
+            }
         }
         "bind" | "alias" => {
             let strategy = v.get("strategy").cloned().unwrap_or(json!("priority"));
@@ -747,10 +748,15 @@ async fn v05_refresh_routes_and_keys() -> Result<()> {
     let h = Hub::new(crate::vault::Vault::open(std::path::Path::new(":memory:"))?)?;
     let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let url = format!("http://{}", socket.local_addr()?);
-    let app = Router::new().route(
-        "/models",
-        get(|| async { Json(json!({"data":[{"id":"mock"}]})) }),
-    );
+    let app = Router::new()
+        .route(
+            "/models",
+            get(|| async { Json(json!({"data":[{"id":"mock"}]})) }),
+        )
+        .route(
+            "/chat/completions",
+            post(|| async { Json(json!({"choices":[{"message":{"content":"ok"}}]})) }),
+        );
     tokio::spawn(async move { axum::serve(socket, app).await });
     let mut first = Vec::new();
     for key in ["first", "rotated"] {
@@ -777,6 +783,26 @@ async fn v05_refresh_routes_and_keys() -> Result<()> {
         .await;
     assert!(matches!(stale, Err(503)));
     assert!(h.pool.health()["a"].is_null());
+    let retained = h.db.channels()?;
+    operation(
+        &h,
+        "save",
+        json!({"kind":"openai","name":"a","model":"mock","url":url}),
+    )
+    .await?;
+    assert!(
+        h.pool
+            .start(
+                &h.http,
+                retained,
+                json!({"messages":[]}),
+                transport::Protocol::Chat,
+                transport::Stats::default()
+            )
+            .await
+            .is_ok()
+    );
+
     operation(
         &h,
         "alias",

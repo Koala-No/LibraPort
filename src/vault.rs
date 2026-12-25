@@ -260,10 +260,21 @@ impl Vault {
             Ok(out)
         })
     }
-    pub fn save(&self, c: &Channel) -> Result<()> {
+    pub fn save(&self, c: &Channel) -> Result<bool> {
+        let config = serde_json::to_string(c)?;
+        // An unchanged probe must not retire backups held by in-flight chains.
+        if let Some(old) = self
+            .routes()?
+            .channels
+            .iter()
+            .find(|old| old.name == c.name)
+            && old.key == c.key
+            && serde_json::to_string(old)? == config
+        {
+            return Ok(false);
+        }
         let dek = random::<32>()?;
         let nonce = random::<12>()?;
-        let config = serde_json::to_string(c)?;
         let secret = cipher(&dek)?
             .encrypt(
                 Nonce::from_slice(&nonce),
@@ -281,7 +292,7 @@ impl Vault {
                 "INSERT OR REPLACE INTO channels VALUES(?,?,?,?,?)",
                 params![c.name, config, wrapped, nonce.as_slice(), secret],
             )?;
-            Ok(())
+            Ok(true)
         })
     }
     pub fn channels(&self) -> Result<Vec<Channel>> {
