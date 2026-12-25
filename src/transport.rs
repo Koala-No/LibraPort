@@ -387,6 +387,16 @@ fn pump(mut r: Response, stream: bool, anth: bool, protocol: Protocol, stats: St
     })
 }
 impl Pool {
+    pub fn reset(&self, name: &str) {
+        if let Ok(mut map) = self.0.lock()
+            && let Some(health) = map.get_mut(name)
+        {
+            *health = Health {
+                generation: health.generation.wrapping_add(1),
+                ..Default::default()
+            };
+        }
+    }
     fn enter<'a>(&'a self, name: &'a str) -> Option<Attempt<'a>> {
         let mut map = self.0.lock().ok()?;
         let h = map.entry(name.into()).or_default();
@@ -718,7 +728,7 @@ async fn v03_half_open() -> Result<()> {
 }
 
 #[tokio::test]
-async fn v04_adaptive_routing() -> Result<()> {
+async fn v05_adaptive_routing() -> Result<()> {
     use axum::{Json, Router, routing::post};
     let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let url = format!("http://{}", socket.local_addr()?);

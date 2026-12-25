@@ -289,7 +289,7 @@ async fn v03_trace_schema_and_repair() -> Result<()> {
 }
 
 #[test]
-fn v04_quota_flush_restart() -> Result<()> {
+fn v05_quota_flush_restart() -> Result<()> {
     let dir = std::env::temp_dir().join(crate::vault::id()?);
     std::fs::create_dir(&dir)?;
     let path = dir.join("test.db");
@@ -384,7 +384,7 @@ fn v04_quota_flush_restart() -> Result<()> {
     );
     assert_eq!(
         hub.db
-            .rows("SELECT meta FROM events WHERE meta->>'kind'='billing'")?
+            .rows("SELECT meta FROM events WHERE meta->>'kind'='billing' AND meta->>'owner' IS NOT NULL")?
             .len(),
         26
     );

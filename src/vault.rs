@@ -115,7 +115,7 @@ mod batch;
 mod live;
 use batch::Write;
 use live::{Live, Routes};
-use tokio::sync::mpsc::{OwnedPermit, Sender};
+use tokio::sync::mpsc::OwnedPermit;
 
 fn now() -> Result<i64> {
     Ok(std::time::SystemTime::now()
@@ -128,28 +128,34 @@ pub struct Vault(
     Arc<Mutex<Connection>>,
     [u8; 32],
     Arc<Mutex<Live>>,
-    Option<Sender<Write>>,
+    Arc<batch::Writer>,
 );
 impl Vault {
     fn attach(db: Connection, path: &Path) -> Result<Self> {
         let readonly = db.is_readonly("main")?;
         let db = Arc::new(Mutex::new(db));
         let writer = if readonly {
-            None
+            batch::Writer::default()
         } else {
-            Some(batch::start(db.clone())?)
+            batch::start(db.clone())?
         };
-        let vault = Self(db, master(path)?, Arc::default(), writer);
+        let vault = Self(db, master(path)?, Arc::default(), Arc::new(writer));
         vault.change(|_| Ok(()))?;
         Ok(vault)
     }
 
     pub fn flush(&self) -> Result<()> {
-        if let Some(writer) = &self.3 {
+        if let Some(writer) = &self.3.sender {
             let (send, recv) = std::sync::mpsc::channel();
-            writer
-                .try_send(Write::Flush(send))
-                .map_err(|_| anyhow::anyhow!("writer unavailable"))?;
+            if tokio::runtime::Handle::try_current().is_ok() {
+                writer
+                    .try_send(Write::Flush(send))
+                    .map_err(|_| anyhow::anyhow!("writer unavailable"))?;
+            } else {
+                writer
+                    .blocking_send(Write::Flush(send))
+                    .map_err(|_| anyhow::anyhow!("writer unavailable"))?;
+            }
             recv.recv().context("ledger flush failed")?;
         }
         Ok(())
@@ -389,21 +395,31 @@ impl Vault {
             keys, sample_bytes, ..
         } = &mut *live;
         let policy = keys.get_mut(&digest).context("invalid key")?;
-        ensure!(policy.remaining > 0, "quota exhausted");
-        ensure!(
-            body.is_null()
-                || policy.models.is_empty()
-                || policy.models.iter().any(|m| body["model"] == *m),
-            "model denied"
-        );
+        let writer = self.3.sender.as_ref().context("read only")?;
+        let reject = |status: u16, reason: &str| {
+            let details = json!({"request_id":request,"endpoint":endpoint,"consumer":policy.consumer,"keyid":policy.id,"status":status,"rejected":true});
+            let _ = writer.try_send(Write::Reject {
+                request: request.clone(),
+                details: details.to_string(),
+            });
+            anyhow::anyhow!("{}", reason)
+        };
+        if policy.remaining <= 0 {
+            return Err(reject(429, "quota exhausted"));
+        }
+        if !body.is_null()
+            && !policy.models.is_empty()
+            && !policy.models.iter().any(|m| body["model"] == *m)
+        {
+            return Err(reject(403, "model denied"));
+        }
         let at = now()?;
         while policy.recent.front().is_some_and(|t| *t <= at - 60) {
             policy.recent.pop_front();
         }
-        ensure!(
-            policy.rpm == 0 || policy.recent.len() < policy.rpm as usize,
-            "rate or budget"
-        );
+        if policy.rpm > 0 && policy.recent.len() >= policy.rpm as usize {
+            return Err(reject(429, "rate or budget"));
+        }
         let day = at / 86400;
         if day != policy.day {
             policy.day = day;
@@ -412,7 +428,9 @@ impl Vault {
         let mut hold = 0;
         if policy.limit > 0 {
             let available = policy.limit - policy.spent;
-            ensure!(available > 0, "rate or budget");
+            if available <= 0 {
+                return Err(reject(429, "rate or budget"));
+            }
             if !channels.is_empty() {
                 channels.retain(|c| {
                     let units = (ceiling(c) * 1e9).ceil();
@@ -422,11 +440,13 @@ impl Vault {
                     hold = hold.max(units as i64);
                     true
                 });
-                ensure!(!channels.is_empty(), "rate or budget");
+                if channels.is_empty() {
+                    return Err(reject(429, "rate or budget"));
+                }
             }
         }
         // Reserve both queue slots before charging. Ticket::drop never needs to wait for I/O.
-        let writer = self.3.as_ref().context("read only")?;
+
         let settlement = writer
             .clone()
             .try_reserve_owned()
@@ -499,7 +519,23 @@ impl Vault {
     }
     pub async fn acquire(&self, path: &str, id: &str, writer: &str) -> Result<()> {
         let (path, id, writer) = (path.to_owned(), id.to_owned(), writer.to_owned());
-        self.run(move |db| db.lease(&path, &id, &writer)).await
+        // If timeout drops the awaiting future, a late blocking grant must release itself.
+        struct Pending(Option<(Vault, String)>);
+        impl Drop for Pending {
+            fn drop(&mut self) {
+                if let Some((vault, id)) = self.0.take() {
+                    let _ = vault.release(&id);
+                }
+            }
+        }
+        let mut grant = self
+            .run(move |db| {
+                db.lease(&path, &id, &writer)?;
+                Ok(Pending(Some((db.clone(), id))))
+            })
+            .await?;
+        grant.0 = None;
+        Ok(())
     }
     pub async fn relinquish(&self, id: &str) -> Result<()> {
         let id = id.to_owned();

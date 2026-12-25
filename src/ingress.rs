@@ -304,7 +304,9 @@ async fn operation(h: &Hub, op: &str, v: V) -> Result<V> {
                 }
             }
             probe(h, &mut c).await?;
+            let name = c.name.clone();
             db.run(move |db| db.save(&c)).await?;
+            h.pool.reset(&name);
         }
         "bind" | "alias" => {
             let strategy = v.get("strategy").cloned().unwrap_or(json!("priority"));
@@ -400,54 +402,76 @@ async fn operation(h: &Hub, op: &str, v: V) -> Result<V> {
 fn local_operation(h: &Hub, op: &str, v: V) -> Result<V> {
     let id = field(&v, "id");
     let db = &h.db;
-    match op{
-        "unalias"=>db.change(|tx|{tx.execute("DELETE FROM bindings WHERE role=?",[format!("alias:{id}")])?;Ok(())})?,
-        "state"=>{
-            let channels=db.rows("SELECT config FROM channels ORDER BY rowid")?;
-            let mut health=h.pool.health();
+    match op {
+        "unalias" => db.change(|tx| {
+            tx.execute("DELETE FROM bindings WHERE role=?", [format!("alias:{id}")])?;
+            Ok(())
+        })?,
+        "state" => {
+            let channels = db.rows("SELECT config FROM channels ORDER BY rowid")?;
+            let mut health = h.pool.health();
             for channel in &channels {
-                let name=field(channel,"name");
-                if health[name].is_null(){health[name]=json!({"state":"healthy","ttft_ms":null,"seconds":0});}
+                let name = field(channel, "name");
+                if health[name].is_null() {
+                    health[name] = json!({"state":"healthy","ttft_ms":null,"seconds":0});
+                }
             }
-            let cooldowns=channels.iter().map(|c|{
-                let name=field(c,"name");
-                (name.to_owned(),health[name]["seconds"].clone())
-            }).collect::<serde_json::Map<_,_>>();
+            let cooldowns = channels
+                .iter()
+                .map(|c| {
+                    let name = field(c, "name");
+                    (name.to_owned(), health[name]["seconds"].clone())
+                })
+                .collect::<serde_json::Map<_, _>>();
             return Ok(json!({
-            "channels":channels,"cooldowns":cooldowns,
-            "roles":db.rows("SELECT json_object('role',role,'chain',json(chain)) FROM bindings WHERE role NOT LIKE 'alias:%'")?,
-            "auto_strategy":db.routes()?.strategies.get("libraport/auto").map(String::as_str).unwrap_or("priority"),
-            "aliases":db.rows("SELECT json_object('name',substr(role,7),'chain',json(chain),'strategy',coalesce(strategy,'priority')) FROM bindings LEFT JOIN strategies USING(role) WHERE role LIKE 'alias:%'")?,
-            "samples":db.rows("SELECT json_object('id',rowid,'keyid',keyid,'expires',expires,'ttl',expires-unixepoch(),'prompt',substr(prompt,1,16384),'truncated',length(prompt)>16384) FROM samples WHERE expires>unixepoch() ORDER BY rowid DESC LIMIT 50")?,
-            "keys":db.rows("SELECT json_object('id',id,'remaining',remaining,'expires',expires,'consumer',coalesce(consumer,'local'),'models',json(coalesce(models,'[]')),'rpm',rpm,'daily',daily) FROM keys LEFT JOIN policies ON keyid=id")?,
-            "health":health,"threads":h.list()?,"leases":leases(h)?,
-            "ledger":db.rows("SELECT json_set(details,'$.started',started,'$.request_id',id) FROM billing ORDER BY seq DESC LIMIT 50")?,
-            "binary":std::env::current_exe()?,"workspace":std::env::current_dir()?
-        }))},
-        "delete"=>db.change(|tx|{
+                "channels":channels,"cooldowns":cooldowns,
+                "roles":db.rows("SELECT json_object('role',role,'chain',json(chain)) FROM bindings WHERE role NOT LIKE 'alias:%'")?,
+                "auto_strategy":db.routes()?.strategies.get("libraport/auto").map(String::as_str).unwrap_or("priority"),
+                "aliases":db.rows("SELECT json_object('name',substr(role,7),'chain',json(chain),'strategy',coalesce(strategy,'priority')) FROM bindings LEFT JOIN strategies USING(role) WHERE role LIKE 'alias:%'")?,
+                "samples":db.rows("SELECT json_object('id',rowid,'keyid',keyid,'expires',expires,'ttl',expires-unixepoch(),'prompt',substr(prompt,1,16384),'truncated',length(prompt)>16384) FROM samples WHERE expires>unixepoch() ORDER BY rowid DESC LIMIT 50")?,
+                "keys":db.rows("SELECT json_object('id',id,'remaining',remaining,'expires',expires,'consumer',coalesce(consumer,'local'),'models',json(coalesce(models,'[]')),'rpm',rpm,'daily',daily) FROM keys LEFT JOIN policies ON keyid=id")?,
+                "health":health,"threads":h.list()?,"leases":leases(h)?,
+                "ledger":db.rows("SELECT json_set(details,'$.started',started,'$.request_id',id) FROM billing ORDER BY seq DESC LIMIT 50")?,
+                "binary":std::env::current_exe()?,"workspace":std::env::current_dir()?
+            }));
+        }
+        "delete" => {
+            db.change(|tx|{
             tx.execute("DELETE FROM bindings WHERE EXISTS(SELECT 1 FROM json_each(bindings.chain) WHERE value=?)",[id])?;
             tx.execute("DELETE FROM channels WHERE name=?",[id])?;
             Ok(())
-        })?,
-        "issue"=>return db.issue(&v),
-        "revoke"=>db.change(|tx|{
-            tx.execute("DELETE FROM keys WHERE id=?",[id])?;
+        })?;
+            h.pool.reset(id);
+        }
+        "issue" => return db.issue(&v),
+        "revoke" => db.change(|tx| {
+            tx.execute("DELETE FROM keys WHERE id=?", [id])?;
             Ok(())
         })?,
-        "sample"=>db.change(|tx|{
-            let seconds=v["seconds"].as_u64().unwrap_or_default().min(900);
-            tx.execute("UPDATE keys SET expires=unixepoch()+? WHERE id=?",rusqlite::params![seconds,id])?;
-            if seconds==0{tx.execute("DELETE FROM samples WHERE keyid=?",[id])?;}
+        "sample" => db.change(|tx| {
+            let seconds = v["seconds"].as_u64().unwrap_or_default().min(900);
+            tx.execute(
+                "UPDATE keys SET expires=unixepoch()+? WHERE id=?",
+                rusqlite::params![seconds, id],
+            )?;
+            if seconds == 0 {
+                tx.execute("DELETE FROM samples WHERE keyid=?", [id])?;
+            }
             Ok(())
         })?,
 
-        "clear"=>{
-            let mut rooms=h.rooms()?;
-            ensure!(rooms.get(id).is_none_or(|r|!r.isolated&&!r.resolving&&matches!(r.state.as_str(),"Done"|"NeedsHuman")),"running");
+        "clear" => {
+            let mut rooms = h.rooms()?;
+            ensure!(
+                rooms.get(id).is_none_or(|r| !r.isolated
+                    && !r.resolving
+                    && matches!(r.state.as_str(), "Done" | "NeedsHuman")),
+                "running"
+            );
             db.tx(|tx|{tx.execute("INSERT INTO events(thread,at,meta) VALUES(?,unixepoch(),json_object('kind','cleared'))",[id])?;Ok(())})?;
             rooms.remove(id);
         }
-        _=>return tool(h,op,v)
+        _ => return tool(h, op, v),
     }
     Ok(json!({"ok":true}))
 }
@@ -541,7 +565,7 @@ fn rpc(h: &Hub, v: V) -> Result<V> {
             if let Ok(mut clients) = h.clients.lock() {
                 clients.insert(name.into(), Instant::now());
             }
-            json!({"protocolVersion":p["protocolVersion"].as_str().unwrap_or("2025-03-26"),"capabilities":{"tools":{}},"serverInfo":{"name":"libraport","version":"0.4.0"}})
+            json!({"protocolVersion":p["protocolVersion"].as_str().unwrap_or("2025-03-26"),"capabilities":{"tools":{}},"serverInfo":{"name":"libraport","version":"0.5.0"}})
         }
         "ping" => json!({}),
         "tools/list" => {
@@ -719,7 +743,7 @@ mod tests {
 }
 
 #[tokio::test]
-async fn v04_refresh_routes_and_keys() -> Result<()> {
+async fn v05_refresh_routes_and_keys() -> Result<()> {
     let h = Hub::new(crate::vault::Vault::open(std::path::Path::new(":memory:"))?)?;
     let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let url = format!("http://{}", socket.local_addr()?);

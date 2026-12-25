@@ -106,8 +106,19 @@ async fn doctor(path: &Path, address: &str, as_json: bool) -> Result<()> {
     }
     Ok(())
 }
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
+    let runtime = tokio::runtime::Runtime::new()?;
+    let mut server = None;
+    let result = runtime.block_on(run(&mut server));
+    // Abort slow HTTP connections and drop their tickets before the final barrier.
+    drop(runtime);
+    if let Some((ledger, _lock)) = server {
+        ledger.flush()?;
+    }
+    result
+}
+
+async fn run(server: &mut Option<(vault::Vault, std::fs::File)>) -> Result<()> {
     if std::env::args().nth(1).as_deref() == Some("mock-worker") {
         let mut task = Vec::new();
         tokio::io::stdin()
@@ -146,7 +157,7 @@ async fn main() -> Result<()> {
         }
         Some("serve") => {}
         _ => {
-            println!("libraport 0.4.0\nserve | mcp | doctor [--json]");
+            println!("libraport 0.5.0\nserve | mcp | doctor [--json]");
             return Ok(());
         }
     }
@@ -167,7 +178,7 @@ async fn main() -> Result<()> {
     })
     .await??;
     worktree::recover(&h).await?;
-    let ledger = db.clone();
+    *server = Some((db.clone(), guard));
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(Duration::from_secs(1)).await;
@@ -191,18 +202,24 @@ async fn main() -> Result<()> {
     } else {
         app.fallback(axum::routing::get(embedded))
     };
-    println!("LibraPort · 枢衡 v0.4.0 http://{address}");
+    println!("LibraPort · 枢衡 v0.5.0 http://{address}");
     let listener = listener.tap_io(|socket| {
         let _ = socket.set_nodelay(true);
     });
+    let mut draining = stopping.subscribe();
     let served = axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             shutdown().await;
             stopping.send_replace(true);
         })
-        .await;
-    ledger.run(vault::Vault::flush).await?;
-    served?;
+        .into_future();
+    tokio::select! {
+        result=served=>result?,
+        _=async {
+            let _=draining.wait_for(|v|*v).await;
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }=>{}
+    }
     Ok(())
 }
 async fn shutdown() {
