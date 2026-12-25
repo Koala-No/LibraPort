@@ -1,12 +1,52 @@
 <p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/brand/lockup-dark.svg"><img src="docs/assets/brand/lockup-light.svg" width="440" alt="LibraPort · 枢衡"></picture></p>
 
-# LibraPort · 枢衡 v0.2.0
+# LibraPort · 枢衡 v0.3.0
 
 枢衡把多家模型、本机 CLI 和 MCP 客户端接到同一个作战室。知隅可以通过一个本地地址调用模型，在枢衡里切换上游和查看用量。
 
+## 工作区
+
+从首页选择计划、审查或排障，填写目标与目录后按 Ctrl+Enter。侧栏按最近活动排列会话，Ctrl+K 可以查找页面与任务。右上角展开席位，查看通道顺序与写锁。切换任务时各自保留插话草稿。会话标题取自内存中的任务目标，重启后回退为会话 ID。
+
+![新建任务](docs/assets/v03/home-1440-dark.png)
+
+![执行中的交接单与实时计量](docs/assets/v03/room-1440-dark.png)
+
+![请求账本与四类 Token 成本](docs/assets/v03/gateway-1440-dark.png)
+
+[工作树差异](docs/assets/v03/diff-1440-dark.png) · [手机作战室](docs/assets/v03/room-360-dark.png) · [手机账本](docs/assets/v03/gateway-360-dark.png)
+
+## 架构与测量
+
+```mermaid
+flowchart LR
+    UI[React 工作区] <-->|HTTP / SSE| Hub[协作与写锁]
+    MCP[MCP stdio / HTTP] --> Hub
+    Hub --> CLI[CLI 与 Git 工作树]
+    Hub --> Pool[通道池与半开探针]
+    Client[模型客户端] --> GW[VirtualKey 与预算预留]
+    GW --> Pool
+    Pool --> Up[多厂商 API]
+    GW --> DB[(SQLite WAL)]
+    Hub --> DB
+    DB --> Metrics[账本与 Prometheus]
+```
+
+每组 500 次本地回环请求，单位为毫秒。附加延迟为网关与直连的同分位数之差。
+
+|并发|JSON 附加 P50|JSON 附加 P95|SSE 附加 P50|SSE 附加 P95|
+|---:|---:|---:|---:|---:|
+|1|11.110|15.755|51.569|55.472|
+|20|131.270|448.170|167.613|1374.354|
+|100|674.877|2322.274|562.598|2339.055|
+
+100 条流测试中采样峰值 RSS 为 47240 KiB。取消后 5.437 ms 内上游释放 100/100 条连接。高并发尾延迟达到秒级。[基准环境与复现](docs/benchmark.md) · [架构决策](docs/adr/) · [实测范围与现场验收表](docs/evaluation.md)
+
+通过响应头 `x-libraport-request-id` 在「请求账本」筛选最近 50 条记录，也可按消费方、通道或状态码查询。通道页显示首 Token 时延 EWMA 和熔断状态。四项单价分别对应普通输入、普通输出、缓存读取和推理，每百万 Token 以美元计价。旧通道沿用原单价。`GET /metrics` 提供 Prometheus 文本指标，启用管理员令牌时需携带 Bearer 令牌。
+
 ## 下载与许可
 
-v0.2.0 请使用下方源码构建步骤。[下载历史版本 v0.1.0](https://github.com/Koala-No/LibraPort/releases/tag/v0.1.0)。解压后进入包根目录。Windows x64 双击 `start.cmd`，Linux x86-64 运行 `./libraport serve`。Linux 包在 Ubuntu 26.04 构建，依赖 OpenSSL 3。打开 <http://127.0.0.1:8787/>。
+v0.3.0 请使用下方源码构建步骤。[下载历史版本 v0.1.0](https://github.com/Koala-No/LibraPort/releases/tag/v0.1.0)。解压后进入包根目录。Windows x64 双击 `start.cmd`，Linux x86-64 运行 `./libraport serve`。Linux 包在 Ubuntu 26.04 构建，依赖 OpenSSL 3。打开 <http://127.0.0.1:8787/>。
 
 本项目采用 [MIT-FC 1.0](LICENSE) 源码可用许可证。第 2 条限制 Anthropic 及相关主体的使用和转授权。再分发时请保留版权声明和许可条款。
 
@@ -30,10 +70,14 @@ cargo run --locked -- serve
 
 `doctor` 检查 SQLite、端口、已保存的上游和三家 CLI 版本。CLI 登录状态和账号额度由厂商客户端管理。首次运行显示 `initialized: false`，启动 `serve` 后创建本地数据。
 
+### Docker
+
+在根目录运行 `docker build -t libraport:0.3.0 .`。Linux 可用 `docker run --rm --network host -v libraport-data:/data libraport:0.3.0`。服务只监听回环地址。容器内的工作区需另行挂载并允许 UID 10001 写入。
+
 ## 配置席位
 
 1. 进入「就绪度与连接」。选择 `openai` 或 `anthropic`，填写通道名、包含版本的 API 基址、模型 ID、密钥和每百万 Token 估价。OpenRouter 使用 `openai` 和 `https://openrouter.ai/api/v1`。可先点厂商预设，按账户修改基址和模型。保存时分页查询 `/models`。目录返回 404、405、501 或缺少部署 ID 时，探测会调用真实模型，最多请求 1 个输出 Token，向量端点使用 `OK`。保存、绑定和手动探测时均可能产生上游费用。相同通道名更新配置。地址变更时重新填写密钥。
-2. 在「按顺序绑定主备通道」选择 Judge，点击刚保存的 API 通道，再点「确认并切换」。同一 API 可以绑定多个席位。多个通道按点击顺序尝试。
+2. 在「席位绑定」选择 Judge，点击刚保存的 API 通道，再点「确认并切换」。同一 API 可以绑定多个席位。多个通道按点击顺序尝试。
 3. 安装并登录官方 CLI 后，点「一键探测」。逐个创建 `cli` 通道，模型栏分别填写 `gemini`、`codex`、`claude`，路径留空自动查找，或填写对应可执行文件的绝对路径。建议分别绑定 Planner、Executor、Specialist。可把已有 API 选作备用。
 4. 返回作战室，在任务下方填写目标项目绝对路径。使用 CLI 只读席位时选择已有提交的 Git 工作区，枢衡会对比执行前后的状态和差异。需要实际修改文件时，给主刀席位绑定有写入能力的 CLI。API 通道返回文本方案。外部 MCP 客户端自行遵守工单的写入权限。
 5. 输入任务，例如「定位设置页在窄屏下的溢出，修复后只验证这条路径」。插话框开头可用 `@Planner`、`@Judge`、`@Executor` 或 `@Specialist` 加空格指定席位。运行时可拟写下一条任务、插话、暂停、会诊、停止或移交写锁。插话会中断当前调用并带上补充指令重新进入该阶段。
@@ -50,7 +94,7 @@ cargo run --locked -- serve
 
 ## 在 VeraFolio · 知隅中使用
 
-在枢衡「密钥与账本」填写消费方、允许模型、RPM、日预算、请求次数并签发，立即复制仅显示一次的完整密钥。在知隅的模型服务设置中添加 OpenAI 兼容服务。
+在枢衡「虚拟密钥」填写消费方、允许模型、RPM、日预算、请求次数并签发，立即复制仅显示一次的完整密钥。在知隅的模型服务设置中添加 OpenAI 兼容服务。
 
 | 字段 | 填写内容 |
 | --- | --- |
@@ -81,7 +125,7 @@ codex -c 'model_provider="libraport"' -c 'model_providers.libraport.name="LibraP
 
 ## 接入 MCP
 
-先启动 `serve`，再到「就绪度与连接」复制带本机绝对路径的配置。Claude Desktop、Claude Code、Gemini CLI 和 Antigravity 将 `libraport` 合入现有 `mcpServers`。Codex 使用 TOML 片段。以下示例假设已把二进制所在目录加入 PATH。
+先启动 `serve`，再到「就绪度与连接」的「客户端接入」复制带本机绝对路径的配置。Claude Desktop、Claude Code、Gemini CLI 和 Antigravity 将 `libraport` 合入现有 `mcpServers`。Codex 使用 TOML 片段。以下示例假设已把二进制所在目录加入 PATH。
 
 ```json
 {
@@ -111,9 +155,9 @@ args = ["mcp"]
 
 会话正文仅在进程内保留，SQLite WAL 按序追加阶段、发言类型、交接、工单、写锁和计费事件。启动回放全部会话元数据，保留每个会话最近 256 条非流式记录供查看。进程中断时，重启释放旧租约并追加中断和 `NeedsHuman` 事件。清空会话追加墓碑，审计元数据保留。
 
-虚拟密钥允许列表匹配请求中的模型 ID 或路由别名，留空允许全部。RPM 使用滚动 60 秒，日预算按 UTC 自然日结算，0 表示不限。启用日预算时同一密钥串行调用，达到估价上限后下一次调用返回 429。单次请求可能超过剩余预算。按通道每百万 Token 的美元价格计费，缺少 usage 时网关按请求与响应每四字节一个 Token 估算，含流式协议开销。
+虚拟密钥允许列表匹配请求中的模型 ID 或路由别名，留空允许全部。RPM 使用滚动 60 秒，日预算按 UTC 自然日结算，0 表示不限。同一密钥可并发调用。事务内检查已结算费用和在途预留，剩余额度不足时返回 429。请求结束后按实际用量结算并释放预留。估算偏低时最终费用可能超过预算。按通道每百万 Token 的美元价格计费，缺少 usage 时网关按请求与响应每四字节一个 Token 估算，含流式协议开销。
 
-按密钥开启「采样请求正文 5 分钟」后，展开「密钥与账本」里的「有效采样」查看正文和剩余秒数，最近 50 条各显示前 16384 个字符。样本暂存于 SQLite 的 `samples` 表，服务运行期间自动清理，到期后重新启动也会清理。「吊销」「删除」「清空会话」显示影响范围，15 秒内可以撤销。
+按密钥开启「采样请求正文 5 分钟」后，展开「虚拟密钥」里的「有效采样」查看正文和剩余秒数，最近 50 条各显示前 16384 个字符。样本暂存于 SQLite 的 `samples` 表，服务运行期间自动清理，到期后重新启动也会清理。「吊销」「删除」「清空会话」显示影响范围，15 秒内可以撤销。
 
 如需本地模拟，在独立终端运行 `cargo run --example chaos`，在控制台添加 OpenAI 兼容通道，地址 `http://127.0.0.1:18789/v1`，模型 `mock`，密钥 `dummy`。将四席绑定到该通道即可查看模拟接力。示例返回固定内容，适合核对接力和流式显示。
 
@@ -121,11 +165,11 @@ args = ["mcp"]
 
 使用已有构建，在项目根目录打开 PowerShell。下列联调使用临时目录和本地 Chaos 上游。先确认 18787 和 18789 端口空闲。
 
-1. 第一分钟核对版本与新协议定向检查。
+1. 第一分钟核对版本与v0.3.0 定向检查。
 
 ```powershell
 .\target\debug\libraport.exe
-cargo test --locked gateway_tests::chaos_protocols -- --exact
+cargo test --locked v03_
 $env:LIBRAPORT_DATA_DIR = Join-Path $env:TEMP ([guid]::NewGuid().ToString())
 $env:LIBRAPORT_BIND = '127.0.0.1:18787'
 .\target\debug\libraport.exe doctor --json

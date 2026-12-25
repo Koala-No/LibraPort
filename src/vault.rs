@@ -1,4 +1,4 @@
-use crate::transport::{Channel, Stats};
+use crate::transport::{Channel, Rates, Stats};
 use aes_gcm::{
     Aes256Gcm, KeyInit, Nonce,
     aead::{Aead, OsRng, Payload, rand_core::RngCore},
@@ -127,6 +127,8 @@ impl Vault {
     pub fn open(path: &Path) -> Result<Self> {
         let db = Connection::open(path)?;
         db.busy_timeout(Duration::from_secs(5))?;
+        let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        ensure!(version <= 3, "unsupported database version");
         db.execute_batch("PRAGMA journal_mode=WAL;PRAGMA foreign_keys=ON;
  CREATE TABLE IF NOT EXISTS channels(name TEXT PRIMARY KEY,config TEXT,wrapped BLOB,nonce BLOB,secret BLOB);
  CREATE TABLE IF NOT EXISTS bindings(role TEXT PRIMARY KEY,chain TEXT);
@@ -136,7 +138,17 @@ impl Vault {
  CREATE TABLE IF NOT EXISTS leases(path TEXT PRIMARY KEY,thread TEXT UNIQUE,writer TEXT);
  CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY,thread TEXT,at INTEGER,meta TEXT);")?;
         db.execute_batch(include_str!("events.sql"))?;
+        if version < 3 {
+            db.execute_batch("BEGIN IMMEDIATE; CREATE INDEX IF NOT EXISTS ledger_time ON ledger(started); PRAGMA user_version=3; COMMIT;")?;
+        }
         Ok(Self(Arc::new(Mutex::new(db)), master(path)?))
+    }
+    pub async fn run<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&Self) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let vault = self.clone();
+        tokio::task::spawn_blocking(move || f(&vault)).await?
     }
     pub fn tx<T>(&self, f: impl FnOnce(&rusqlite::Transaction) -> Result<T>) -> Result<T> {
         let mut db = self
@@ -273,9 +285,36 @@ impl Vault {
             Ok(json!({"id":kid,"key":key}))
         })
     }
+    #[cfg(test)]
     pub fn reserve(&self, key: &str, body: &V) -> Result<Ticket> {
+        self.reserve_request(key, body, id()?, "test", &[])
+    }
+    pub fn reserve_request(
+        &self,
+        key: &str,
+        body: &V,
+        request: String,
+        endpoint: &str,
+        channels: &[Channel],
+    ) -> Result<Ticket> {
+        let payload = body.to_string();
+        let max_output = if endpoint.ends_with("embeddings") {
+            0
+        } else {
+            ["max_completion_tokens", "max_output_tokens", "max_tokens"]
+                .iter()
+                .filter_map(|k| body[*k].as_u64())
+                .max()
+                .unwrap_or(4096)
+                .saturating_mul(body["n"].as_u64().unwrap_or(1).max(1))
+        };
+        let ceiling = channels
+            .iter()
+            .map(|c| c.rates().ceiling(payload.len() as u64, max_output))
+            .fold(0., f64::max);
+        ensure!(ceiling.is_finite(), "invalid ceiling");
         ensure!(key.starts_with("vk_lp_"), "invalid key");
-        let request = id()?;
+
         let (models,consumer)=self.tx(|db|{
             let kid:String=db.query_row(
                 "UPDATE keys SET remaining=remaining-1 WHERE digest=? AND remaining>0 RETURNING id",
@@ -283,10 +322,24 @@ impl Vault {
             let (consumer,allowed,rpm,daily):(String,String,i64,f64)=db.query_row("SELECT consumer,models,rpm,daily FROM policies WHERE keyid=?",[&kid],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?.unwrap_or(("local".into(),"[]".into(),0,0.));
             let models:Vec<String>=serde_json::from_str(&allowed)?;
             ensure!(body.is_null() || models.is_empty() || models.iter().any(|m| body["model"]==*m),"model denied");
-            let (recent,spent,pending):(i64,f64,i64)=db.query_row("SELECT count(*) FILTER(WHERE started>unixepoch()-60),coalesce(sum(details->>'cost') FILTER(WHERE started>=unixepoch('now','start of day')),0),count(*) FILTER(WHERE details='{}') FROM ledger WHERE keyid=?",[&kid],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
-            ensure!((rpm==0 || recent<rpm) && (daily==0. || spent<daily && pending==0),"rate or budget");
-            db.execute("INSERT INTO ledger VALUES(?,?,unixepoch(),'{}')",params![request,kid])?;
-            if !body.is_null(){db.execute("INSERT INTO samples SELECT id,expires,? FROM keys WHERE id=? AND expires>unixepoch()",params![body.to_string(),kid])?;}
+            if rpm > 0 {
+                let recent: i64 = db.query_row(
+                    "SELECT count(*) FROM ledger WHERE keyid=? AND started>unixepoch()-60",
+                    [&kid], |r| r.get(0))?;
+                ensure!(recent < rpm, "rate or budget");
+            }
+            let hold = (ceiling * 1e9).ceil() as i64;
+            if daily > 0. {
+                let committed:i64=db.query_row(
+                    "SELECT coalesce(sum(CAST(round(1e9*coalesce(details->>'reserved',details->>'cost',0)) AS INTEGER)),0)
+                     FROM ledger WHERE keyid=? AND started>=unixepoch('now','start of day')",
+                    [&kid], |r| r.get(0))?;
+                let limit=(daily*1e9).round() as i64;
+                ensure!(committed<limit && hold<=limit-committed,"rate or budget");
+            }
+            let pending=json!({"reserved":hold as f64/1e9,"request_id":request,"endpoint":endpoint,"consumer":consumer});
+            db.execute("INSERT INTO ledger VALUES(?,?,unixepoch(),?)",params![request,kid,pending.to_string()])?;
+            if !body.is_null(){db.execute("INSERT INTO samples SELECT id,expires,? FROM keys WHERE id=? AND expires>unixepoch()",params![payload,kid])?;}
             Ok((models,consumer))
         })?;
         Ok(Ticket {
@@ -296,6 +349,7 @@ impl Vault {
             consumer,
             vault: self.clone(),
             request,
+            endpoint: endpoint.into(),
             start: Instant::now(),
             stats: Stats::default(),
             finished: false,
@@ -324,6 +378,14 @@ impl Vault {
             Ok(())
         })
     }
+    pub async fn acquire(&self, path: &str, id: &str, writer: &str) -> Result<()> {
+        let (path, id, writer) = (path.to_owned(), id.to_owned(), writer.to_owned());
+        self.run(move |db| db.lease(&path, &id, &writer)).await
+    }
+    pub async fn relinquish(&self, id: &str) -> Result<()> {
+        let id = id.to_owned();
+        self.run(move |db| db.release(&id)).await
+    }
     pub fn release(&self, thread: &str) -> Result<()> {
         self.tx(|db| {
             db.execute("DELETE FROM leases WHERE thread=?", [thread])?;
@@ -338,23 +400,38 @@ pub struct Ticket {
     consumer: String,
     vault: Vault,
     request: String,
+    endpoint: String,
     start: Instant,
     pub stats: Stats,
     pub finished: bool,
 }
-pub fn cost(usage: &V, price: f64) -> f64 {
-    let count = usage["total_tokens"].as_f64().unwrap_or_else(|| {
-        [
-            "prompt_tokens",
-            "completion_tokens",
-            "input_tokens",
-            "output_tokens",
-        ]
-        .iter()
-        .filter_map(|k| usage[*k].as_f64())
-        .sum()
-    });
-    count * price / 1_000_000.
+pub fn breakdown(usage: &V, rates: Rates) -> V {
+    let count = |v: &V| v.as_u64().unwrap_or_default();
+    let cached = count(&usage["prompt_tokens_details"]["cached_tokens"])
+        .max(count(&usage["input_tokens_details"]["cached_tokens"]))
+        .max(count(&usage["cached_tokens"]));
+    let thinking = count(&usage["completion_tokens_details"]["reasoning_tokens"])
+        .max(count(&usage["output_tokens_details"]["reasoning_tokens"]))
+        .max(count(&usage["reasoning_tokens"]));
+    let output = usage["completion_tokens"]
+        .as_u64()
+        .unwrap_or(count(&usage["output_tokens"]));
+    let input = usage["prompt_tokens"]
+        .as_u64()
+        .or(usage["input_tokens"].as_u64())
+        .unwrap_or_else(|| count(&usage["total_tokens"]).saturating_sub(output));
+    // Anthropic reports cache reads and writes outside input_tokens.
+    let tokens = [
+        input
+            .saturating_sub(cached)
+            .saturating_add(count(&usage["cache_creation_input_tokens"])),
+        output.saturating_sub(thinking),
+        cached.saturating_add(count(&usage["cache_read_input_tokens"])),
+        thinking,
+    ];
+    let prices = [rates.input, rates.output, rates.cached, rates.reasoning];
+    let costs = std::array::from_fn::<_, 4, _>(|i| tokens[i] as f64 * prices[i] / 1e6);
+    json!({"tokens":tokens,"costs":costs,"total":costs.iter().sum::<f64>()})
 }
 impl Drop for Ticket {
     fn drop(&mut self) {
@@ -365,30 +442,41 @@ impl Drop for Ticket {
                 .or(m.usage["output_tokens"].as_u64())
                 .unwrap_or_default();
             let mut v = json!(&*m);
+            v["request_id"] = json!(self.request);
+            v["endpoint"] = json!(self.endpoint);
             v["consumer"] = json!(self.consumer);
             v["ms"] = json!(ms);
             v["tpot"] =
                 json!(ms.saturating_sub(m.ttft) / u128::from(tokens.saturating_sub(1).max(1)));
             if m.usage.is_null() && self.output_bytes > 0 {
-                v["usage"] = json!({"estimated":true,"total_tokens":(self.input_bytes+self.output_bytes).div_ceil(4)});
+                v["usage"] = json!({"estimated":true,"input_tokens":self.input_bytes.div_ceil(4),"output_tokens":self.output_bytes.div_ceil(4)});
             }
-            v["cost"] = json!(cost(&v["usage"], m.price));
+            v["billing"] = breakdown(&v["usage"], m.rates);
+            v["cost"] = v["billing"]["total"].clone();
             v["hops"] = json!(m.attempts.len().saturating_sub(1));
             if !self.finished && m.status <= 200 {
                 v["status"] = json!(499);
             }
-            if self
-                .vault
-                .tx(|db| {
-                    db.execute(
-                        "UPDATE ledger SET details=? WHERE id=?",
-                        params![v.to_string(), self.request],
-                    )?;
-                    Ok(())
-                })
-                .is_err()
-            {
-                eprintln!("ledger write failed");
+            let vault = self.vault.clone();
+            let request = self.request.clone();
+            let settle = move || {
+                if vault
+                    .tx(|db| {
+                        db.execute(
+                            "UPDATE ledger SET details=? WHERE id=?",
+                            params![v.to_string(), request],
+                        )?;
+                        Ok(())
+                    })
+                    .is_err()
+                {
+                    eprintln!("ledger write failed");
+                }
+            };
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn_blocking(settle);
+            } else {
+                settle();
             }
         }
     }

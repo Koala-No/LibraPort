@@ -1,6 +1,6 @@
 import { test, expect } from "@playwright/test";
 import { spawn, execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 const windows = process.platform === "win32";
@@ -100,10 +100,12 @@ chaosTest(
     await page
       .context()
       .grantPermissions(["clipboard-read", "clipboard-write"]);
+    await click("客户端接入");
     await page.getByRole("button", { name: "复制" }).first().click();
     expect(await page.evaluate(() => navigator.clipboard.readText())).toContain(
       "mcpServers",
     );
+    await click("通道管理");
     await click("一键探测");
     await expect(
       page.getByText("gemini", { exact: false }).first(),
@@ -118,6 +120,7 @@ chaosTest(
     for (const role of ["Judge", "Planner", "Executor", "Specialist"])
       await admin("bind", { role, chain: ["Chaos"] });
     await click("返回作战室");
+    await click("席位");
     await expect(page.getByText("已绑定")).toHaveCount(4);
     const task = page.getByLabel("任务目标");
     await task.fill("请验证响应");
@@ -261,7 +264,10 @@ chaosTest(
           (mode === "dark")
         )
           await page
-            .getByText(mode === "dark" ? "深色" : "浅色", { exact: true })
+            .getByRole("button", {
+              name: mode === "dark" ? "深色" : "浅色",
+              exact: true,
+            })
             .click();
         await page
           .locator(".samples")
@@ -282,3 +288,131 @@ chaosTest(
     await expect(page.locator(".samples pre")).toHaveCount(0);
   },
 );
+
+chaosTest("v03 relay and four-rate ledger", async ({ page, fixture }) => {
+  const { admin, env } = fixture;
+  const workspace = join(env.LIBRAPORT_DATA_DIR!, "sample");
+  execFileSync("git", [
+    "clone",
+    "--quiet",
+    "--no-hardlinks",
+    resolve(".."),
+    workspace,
+  ]);
+  writeFileSync(join(workspace, "draft.txt"), "local draft");
+  await admin("save", {
+    name: "Chaos",
+    kind: "openai",
+    url: "http://127.0.0.1:18789/v1",
+    model: "mock",
+    key: "dummy",
+    input_price: 2,
+    output_price: 8,
+    cached_input_price: 0.5,
+    reasoning_price: 12,
+  });
+  for (const role of ["Judge", "Planner", "Executor", "Specialist"])
+    await admin("bind", { role, chain: ["Chaos"] });
+  const open = async (path: string) => {
+    await page.goto(base + path);
+    await page.getByLabel("管理员令牌").fill("chaos-admin");
+    await page.getByRole("button", { name: "连接", exact: true }).click();
+  };
+  await open("/switchboard");
+  await page.getByRole("button", { name: "编辑", exact: true }).click();
+  await expect(page.locator('[name="reasoning_price"]')).toHaveValue("12");
+  for (const name of ["input", "output", "cached_input", "reasoning"])
+    await expect(page.locator('[name="' + name + '_price"]')).toHaveCount(1);
+  await page.getByRole("button", { name: "席位绑定" }).click();
+  await expect(page.getByText("按顺序绑定主备通道")).toBeVisible();
+  await page.getByRole("button", { name: "返回作战室" }).click();
+  await page.getByText("审查代码").click();
+  await expect(page.getByLabel("任务目标")).toHaveValue(/审查/);
+  await page.getByLabel("任务目标").fill("");
+  await page.getByLabel("Workspace").fill(workspace);
+  await page.getByLabel("隔离工作树").check();
+  await page
+    .getByLabel("任务目标")
+    .fill("检查模型路由，验证模拟上游返回 200。");
+  await page.getByRole("button", { name: "发起任务" }).click();
+  await page.waitForURL("**/threads/*");
+  const thread = new URL(page.url()).pathname.split("/").pop()!;
+  await expect(page.getByText(/从 HEAD 开始/)).toBeAttached();
+  const brief = page.locator(".brief").first();
+  await expect(brief).toBeVisible({ timeout: 15000 });
+  writeFileSync(
+    join(env.LIBRAPORT_DATA_DIR!, "worktrees", thread, "check.json"),
+    '{"expected_status": 200}\n',
+  );
+  await brief.locator("summary").click();
+  await expect(page.getByLabel("任务目标")).toBeEditable();
+  await expect(page.getByLabel("Interjection")).toBeEditable();
+  const capture = async (name: string, width: number, dark: boolean) => {
+    await page.setViewportSize({ width, height: width === 360 ? 800 : 900 });
+    if (
+      (await page
+        .locator("html")
+        .evaluate((el) => el.classList.contains("dark"))) !== dark
+    )
+      await page
+        .getByRole("button", { name: dark ? "深色" : "浅色", exact: true })
+        .click();
+    await expect(page.locator("html")).toHaveClass(
+      dark ? /dark/ : /^(?!.*dark)/,
+    );
+    if (name === "gateway") {
+      await page
+        .getByRole("heading", { name: "请求账本" })
+        .evaluate((el) => el.scrollIntoView());
+      await expect(page.locator(".billing").first()).toBeInViewport();
+    } else if (name !== "home") {
+      await expect(page.locator(".telemetry")).toBeInViewport();
+      await expect(page.getByLabel("任务目标")).toBeInViewport();
+    }
+    expect(
+      await page
+        .locator("main")
+        .evaluate((el) => el.scrollWidth <= el.clientWidth),
+    ).toBeTruthy();
+    await page.screenshot({
+      path:
+        "../target/v03/" +
+        name +
+        "-" +
+        width +
+        "-" +
+        (dark ? "dark" : "light") +
+        ".png",
+    });
+  };
+  await capture("room", 1440, true);
+  await expect(page.getByText(/Git diff/).first()).toBeVisible({
+    timeout: 15000,
+  });
+  await page
+    .getByText(/Git diff/)
+    .first()
+    .click();
+  await expect(page.getByText(/expected_status/).first()).toBeVisible();
+  await page
+    .locator(".brief")
+    .last()
+    .evaluate((el) => el.scrollIntoView({ block: "center" }));
+  await expect(page.getByText(/expected_status/).first()).toBeInViewport();
+  await capture("diff", 1440, true);
+  for (const width of [1440, 360])
+    for (const dark of [false, true])
+      if (width !== 1440 || !dark) await capture("room", width, dark);
+  await open("/gateway");
+  await expect(page.locator(".billing").first()).toContainText("0.00007200");
+  await expect(page.getByText(/TTFT.*TPOT/).first()).toBeVisible();
+  for (const width of [1440, 360])
+    for (const dark of [true, false]) await capture("gateway", width, dark);
+  await page.getByRole("searchbox").fill("missing-channel");
+  await expect(page.getByText("没有匹配的请求")).toBeVisible();
+  await open("/");
+  await expect(page.getByLabel("任务目标")).toBeVisible();
+  for (const width of [1440, 360])
+    for (const dark of [false, true]) await capture("home", width, dark);
+  await admin("discard", { id: thread });
+});

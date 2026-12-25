@@ -1,4 +1,4 @@
-name: Compile
+name: Core and console
 on: [push, pull_request]
 permissions:
   contents: read
@@ -11,3 +11,19 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: cargo check --locked
+      - if: runner.os != 'macOS'
+        run: cargo test --locked v03_
+      - if: runner.os != 'macOS'
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - if: runner.os != 'macOS'
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10.28.2
+      - if: runner.os != 'macOS'
+        run: pnpm --dir web install --frozen-lockfile
+      - if: runner.os != 'macOS'
+        run: pnpm --dir web build
+      - if: runner.os == 'Linux' && github.event_name == 'pull_request'
+        run: docker build -t libraport:ci .

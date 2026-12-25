@@ -22,7 +22,7 @@ async fn chat(Json(v): Json<Value>) -> impl IntoResponse {
         return Json(json!({"choices":[{"message":{"content":answer}}]})).into_response();
     }
     let answer = answer.to_owned();
-    let data = async_stream::stream! {for ch in answer.chars(){tokio::time::sleep(std::time::Duration::from_millis(55)).await;yield Ok::<_,std::convert::Infallible>(format!("data: {}\n\n",json!({"choices":[{"delta":{"content":ch.to_string()}}]})));}yield Ok("data: {\"choices\":[],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":16,\"total_tokens\":28}}\n\ndata: [DONE]\n\n".into());};
+    let data = async_stream::stream! {for ch in answer.chars(){tokio::time::sleep(std::time::Duration::from_millis(55)).await;yield Ok::<_,std::convert::Infallible>(format!("data: {}\n\n",json!({"choices":[{"delta":{"content":ch.to_string()}}]})));}yield Ok("data: {\"choices\":[],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":16,\"prompt_tokens_details\":{\"cached_tokens\":4},\"completion_tokens_details\":{\"reasoning_tokens\":6},\"total_tokens\":28}}\n\ndata: [DONE]\n\n".into());};
     (
         [("content-type", "text/event-stream")],
         axum::body::Body::from_stream(data),
