@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="512" height="512">
+  <!-- Precision Hexagonal Port Frame -->
+  <path d="M 64 10 L 110 36.5 L 110 91.5 L 64 118 L 18 91.5 L 18 36.5 Z"
+        fill="none" stroke="#0F172A" stroke-width="7" stroke-linejoin="round"/>
+  <!-- Three Agent/Gateway Routing Conduits -->
+  <path d="M 33 45 L 54 58 M 95 45 L 74 58 M 64 98 L 64 76"
+        fill="none" stroke="#0F172A" stroke-width="7.5" stroke-linecap="round"/>
+  <!-- Horizontal Libra Balance Crossbar -->
+  <path d="M 30 64 L 50 64 M 78 64 L 98 64"
+        fill="none" stroke="#0F172A" stroke-width="4.5" stroke-linecap="round" opacity="0.7"/>
+  <!-- Terminal Port Nodes -->
+  <circle cx="33" cy="45" r="5.5" fill="#0F172A"/>
+  <circle cx="95" cy="45" r="5.5" fill="#0F172A"/>
+  <circle cx="64" cy="98" r="5.5" fill="#0F172A"/>
+  <!-- Central Arbiter Ring & Core -->
+  <circle cx="64" cy="64" r="13.5" fill="none" stroke="#0F172A" stroke-width="5.5"/>
+  <circle cx="64" cy="64" r="5.5" fill="#0F172A"/>
+</svg>

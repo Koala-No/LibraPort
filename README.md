@@ -1,0 +1,133 @@
+<p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/brand/lockup-dark.svg"><img src="docs/assets/brand/lockup-light.svg" width="440" alt="LibraPort · 枢衡"></picture></p>
+
+# LibraPort · 枢衡 v0.1.0
+
+枢衡把多家模型、本机 CLI 和 MCP 客户端接到同一个作战室。知隅可以通过一个本地地址调用模型，在枢衡里切换上游和查看用量。
+
+## 下载与许可
+
+[下载 v0.1.0](https://github.com/Koala-No/LibraPort/releases/tag/v0.1.0)。解压后进入包根目录。Windows x64 双击 `start.cmd`，Linux x86-64 运行 `./libraport serve`。Linux 包在 Ubuntu 26.04 构建，依赖 OpenSSL 3。打开 <http://127.0.0.1:8787/>。
+
+本项目采用 [MIT-FC 1.0](LICENSE) 源码可用许可证。第 2 条限制 Anthropic 及相关主体的使用和转授权。再分发时请保留版权声明和许可条款。
+
+## 从源码启动
+
+Windows 双击项目根目录的 `start.cmd`，或在 PowerShell 运行以下命令。打开 <http://127.0.0.1:8787/>。保持终端运行，按 Ctrl+C 退出。
+
+```powershell
+.\start.cmd
+```
+
+脚本优先使用已有产物。首次从源码构建或更新代码后，需要稳定版 Rust、C/C++ 编译工具、Node.js 24 和 pnpm 12。在项目根目录执行以下命令。
+
+```sh
+pnpm --dir web install --frozen-lockfile
+pnpm --dir web build
+cargo build --locked --bin libraport
+cargo run --locked -- doctor --json
+cargo run --locked -- serve
+```
+
+`doctor` 检查 SQLite、端口、已保存的上游和三家 CLI 版本。CLI 登录状态和账号额度由厂商客户端管理。首次运行显示 `initialized: false`，启动 `serve` 后创建本地数据。
+
+## 配置席位
+
+1. 进入「就绪度与连接」。选择 `openai` 或 `anthropic`，填写通道名、包含版本的 API 基址、模型 ID、密钥和每百万 Token 估价。OpenRouter 使用 `openai` 和 `https://openrouter.ai/api/v1`。保存时查询上游 `/models`，核对模型 ID。相同通道名更新配置。地址变更时重新填写密钥。
+2. 在「按顺序绑定主备通道」选择 Judge，点击刚保存的 API 通道，再点「确认并切换」。同一 API 可以绑定多个席位。多个通道按点击顺序尝试。
+3. 安装并登录官方 CLI 后，点「一键探测」。逐个创建 `cli` 通道，模型栏分别填写 `gemini`、`codex`、`claude`，路径留空自动查找，或填写对应可执行文件的绝对路径。建议分别绑定 Planner、Executor、Specialist。可把已有 API 选作备用。
+4. 返回作战室，在任务下方填写目标项目绝对路径。使用 CLI 只读席位时选择已有提交的 Git 工作区，枢衡会对比执行前后的状态和差异。需要实际修改文件时，给主刀席位绑定有写入能力的 CLI。API 通道返回文本方案。外部 MCP 客户端自行遵守工单的写入权限。
+5. 输入任务，例如「定位设置页在窄屏下的溢出，修复后只验证这条路径」。插话框开头可用 `@Planner`、`@Judge`、`@Executor` 或 `@Specialist` 加空格指定席位。运行时可拟写下一条任务、插话、暂停、会诊、停止或移交写锁。插话会中断当前调用并带上补充指令重新进入该阶段。
+
+默认任务时限 900 秒，最多会诊 3 轮。达到上限后查看 `NeedsHuman` 诊断卡。MCP `dispatch_task` 可传入 `seconds`、`max_hops`、`budget` 和 `writer`。预算默认为 2，按通道填写的统一货币估价计算。估价为零时该调用计零。CLI 订阅及外部 MCP 客户端的实际费用由对应账户结算。
+
+## 在 VeraFolio · 知隅中使用
+
+在枢衡「密钥与账本」填写消费方、允许模型、RPM、日预算、请求次数并签发，立即复制仅显示一次的完整密钥。在知隅的模型服务设置中添加 OpenAI 兼容服务。
+
+| 字段 | 填写内容 |
+| --- | --- |
+| Base URL | `http://127.0.0.1:8787/v1` |
+| API Key | 刚签发的 `vk_lp_` 开头的完整密钥 |
+| 聊天模型 | `libraport/auto`、`libraport/judge` 或模型目录里的具体 ID |
+| 向量模型 | 上游实际支持的 Embedding 模型 ID |
+
+`libraport/auto` 依次使用已保存的 API 通道及默认模型。`libraport/judge` 使用裁判绑定顺序。指定模型 ID 时只尝试列出该模型的通道。`GET /v1/models`、`POST /v1/chat/completions` 和 `POST /v1/embeddings` 都需要 Bearer 鉴权，每次鉴权成功消耗一次请求额度。
+
+## 接入 MCP
+
+先启动 `serve`，再到「就绪度与连接」复制带本机绝对路径的配置。Claude Desktop、Claude Code、Gemini CLI 和 Antigravity 将 `libraport` 合入现有 `mcpServers`。Codex 使用 TOML 片段。以下示例假设已把二进制所在目录加入 PATH。
+
+```json
+{
+  "mcpServers": {
+    "libraport": { "command": "libraport", "args": ["mcp"] }
+  }
+}
+```
+
+```toml
+[mcp_servers.libraport]
+command = "libraport"
+args = ["mcp"]
+```
+
+支持 Streamable HTTP 的客户端可直接连接 `http://127.0.0.1:8787/mcp`。`libraport mcp` 通过 stdio 桥接同一个服务。服务仅监听回环地址，本机控制面和 MCP 共享当前用户的信任边界。
+
+- `thread_list` 列出会话，`thread_read` 传入 `thread` 读取时间线，`thread_post` 传入 `thread` 和 `text` 插话。
+- `dispatch_task` 传入 `text` 和 `workspace` 发起任务。`consult_specialist` 传入 `thread` 和 `text` 请求会诊。`lease_status` 列出写租约。
+- 客户端初始化后 10 分钟内，在控制台新建 `mcp` 通道，模型栏填写初始化时的 `clientInfo.name` 并绑定席位。调用 `pending_consultations` 获取 `thread` 和 `pending`，以 `thread_post` 传入 `thread`、`client`、`ticket`、`action: "claim"` 认领。完成后将 `action` 改为 `reply` 并加上 `text` 回复。工单等待时间为 90 秒。
+
+## 数据与诊断
+
+`LIBRAPORT_BIND` 默认 `127.0.0.1:8787`，服务和 stdio 桥使用同一回环地址。`LIBRAPORT_DATA_DIR` 默认 `.libraport/`。兼容旧变量 `LIBRAPORT_PORT`、`LIBRAPORT_HOME`。`LIBRAPORT_WEB` 指向静态产物。设置 `LIBRAPORT_ADMIN_TOKEN` 后，控制台需要输入令牌，刷新后重新输入。HTTP MCP 和管理 API 使用 `Authorization: Bearer <管理员令牌>`。stdio 客户端启动桥时须继承同一令牌。
+
+默认生成本地密钥文件，Windows 使用当前账户的 DPAPI 保护，Unix 使用 0600 权限。也可在首次启动前设置至少 32 字节的随机 `LIBRAPORT_MASTER_KEY`，后续保持相同来源与值。备份数据库时保留对应的密钥材料。
+
+会话正文仅在进程内保留，SQLite WAL 按序追加阶段、发言类型、交接、工单、写锁和计费事件。启动回放全部会话元数据，保留每个会话最近 256 条非流式记录供查看。进程中断时，重启释放旧租约并追加中断和 `NeedsHuman` 事件。清空会话追加墓碑，审计元数据保留。
+
+虚拟密钥允许列表匹配请求中的模型 ID 或路由别名，留空允许全部。RPM 使用滚动 60 秒，日预算按 UTC 自然日结算，0 表示不限。启用日预算时同一密钥串行调用，达到估价上限后下一次调用返回 429。单次请求可能超过剩余预算。按通道每百万 Token 的美元价格计费，缺少 usage 时网关按请求与响应每四字节一个 Token 估算，含流式协议开销。
+
+按密钥开启「采样请求正文 5 分钟」后，样本暂存于 SQLite 的 `samples` 表，服务运行期间自动清理，到期后重新启动也会清理。「吊销」「删除」「清空会话」显示影响范围，15 秒内可以撤销。
+
+如需本地模拟，在独立终端运行 `cargo run --example chaos`，在控制台添加 OpenAI 兼容通道，地址 `http://127.0.0.1:18789/v1`，模型 `mock`，密钥 `dummy`。将四席绑定到该通道即可查看模拟接力。示例返回固定内容，适合核对接力和流式显示。
+
+## Windows 11 三分钟冒烟检查
+
+使用已有构建，在项目根目录打开 PowerShell。下列联调使用临时目录和本地 Chaos 上游。先确认 18787 和 18789 端口空闲。
+
+1. 第一分钟检查 Job Object 超时与取消回收，并查看 CLI 探测结果。
+
+```powershell
+cargo test --locked mock_tree_cancel
+$env:LIBRAPORT_DATA_DIR = Join-Path $env:TEMP ([guid]::NewGuid().ToString())
+$env:LIBRAPORT_BIND = '127.0.0.1:18787'
+.\target\debug\libraport.exe doctor --json
+```
+
+2. 第二分钟启动服务和模拟上游，打开就绪度页。
+
+```powershell
+cargo build --locked --example chaos
+$chaos = Start-Process .\target\debug\examples\chaos.exe -PassThru
+$hub = Start-Process .\target\debug\libraport.exe -ArgumentList serve -PassThru
+Start-Process 'http://127.0.0.1:18787/switchboard'
+```
+
+3. 第三分钟在同一终端探测并保存模拟通道，验证模型目录、聊天和 MCP。预期看到 `mock`、模拟文本和工具列表。
+
+```powershell
+$base = 'http://127.0.0.1:18787'
+$admin = @{'x-libraport'='console'}
+if ($env:LIBRAPORT_ADMIN_TOKEN) { $admin.Authorization = "Bearer $env:LIBRAPORT_ADMIN_TOKEN" }
+function Invoke-Hub($op, $data) {
+  Invoke-RestMethod "$base/api/admin/$op" -Method Post -Headers $admin -ContentType application/json -Body ($data | ConvertTo-Json -Depth 6)
+}
+Invoke-Hub save @{name='Chaos';kind='openai';url='http://127.0.0.1:18789/v1';model='mock';key='dummy'}
+$vk = Invoke-Hub issue @{consumer='smoke';quota=2;models=@('mock')}
+$auth = @{Authorization="Bearer $($vk.key)"}
+(Invoke-RestMethod "$base/v1/models" -Headers $auth).data
+$body = @{model='mock';messages=@(@{role='user';content='ping'})} | ConvertTo-Json -Depth 6
+(Invoke-RestMethod "$base/v1/chat/completions" -Headers $auth -Method Post -ContentType application/json -Body $body).choices.message
+'{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | .\target\debug\libraport.exe mcp
+Stop-Process -Id $hub.Id,$chaos.Id
+```

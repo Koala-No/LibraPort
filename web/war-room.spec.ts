@@ -1,0 +1,193 @@
+import { test, expect } from "@playwright/test";
+import { spawn, execFileSync } from "node:child_process";
+import { mkdtempSync, rmSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { tmpdir } from "node:os";
+const windows = process.platform === "win32";
+const exe = (name: string) =>
+  resolve("../target/debug", name + (windows ? ".exe" : ""));
+const base = "http://127.0.0.1:18787";
+test.use({
+  channel: windows ? "chrome" : undefined,
+  viewport: { width: 1440, height: 900 },
+});
+test("Chaos relay and shared gateway", async ({ page, request }) => {
+  test.setTimeout(65000);
+  const home = mkdtempSync(join(tmpdir(), "libraport-"));
+  const env = {
+    ...process.env,
+    LIBRAPORT_BIND: "127.0.0.1:18787",
+    LIBRAPORT_ADMIN_TOKEN: "chaos-admin",
+    LIBRAPORT_DATA_DIR: home,
+    LIBRAPORT_WEB: resolve("dist"),
+  };
+  const chaos = spawn(exe("examples/chaos"), [], { stdio: "inherit" });
+  const server = spawn(exe("libraport"), ["serve"], { env, stdio: "inherit" });
+  const admin = async (op: string, data = {}) => {
+    const response = await request.post(base + "/api/admin/" + op, {
+      headers: { Authorization: "Bearer chaos-admin" },
+      data,
+    });
+    expect(response.ok(), op).toBeTruthy();
+    return response.json();
+  };
+  try {
+    await expect
+      .poll(async () => {
+        if (server.exitCode !== null || chaos.exitCode !== null)
+          throw Error("Test ports unavailable");
+        return Promise.all(
+          [base, "http://127.0.0.1:18789/v1/models"].map((url) =>
+            request
+              .get(url)
+              .then((r) => r.status())
+              .catch(() => 0),
+          ),
+        );
+      })
+      .toEqual([200, 200]);
+    const health = JSON.parse(
+      execFileSync(exe("libraport"), ["doctor", "--json"], {
+        env,
+        timeout: 35000,
+        encoding: "utf8",
+      }),
+    );
+    expect(health.sqlite).toBe("ok");
+    await page.goto(base);
+    const click = (name: string) =>
+      page.getByRole("button", { name, exact: true }).click();
+    expect(
+      (
+        await request.post(base + "/api/admin/state", {
+          headers: { "x-libraport": "console" },
+          data: {},
+        })
+      ).status(),
+    ).toBe(403);
+    const login = async () => {
+      await page.getByLabel("管理员令牌").fill("chaos-admin");
+      await click("连接");
+    };
+    await login();
+    await expect(page).toHaveURL(base + "/switchboard");
+    await page
+      .context()
+      .grantPermissions(["clipboard-read", "clipboard-write"]);
+    await page.getByRole("button", { name: "复制" }).first().click();
+    expect(await page.evaluate(() => navigator.clipboard.readText())).toContain(
+      "mcpServers",
+    );
+    await click("一键探测");
+    await expect(
+      page.getByText("gemini", { exact: false }).first(),
+    ).toBeVisible({ timeout: 35000 });
+    await admin("save", {
+      name: "Chaos",
+      kind: "openai",
+      url: "http://127.0.0.1:18789/v1",
+      model: "mock",
+      key: "dummy",
+    });
+    for (const role of ["Judge", "Planner", "Executor", "Specialist"])
+      await admin("bind", { role, chain: ["Chaos"] });
+    await click("返回作战室");
+    await expect(page.getByText("已绑定")).toHaveCount(4);
+    const task = page.getByLabel("任务目标");
+    await task.fill("请验证响应");
+    await click("发起任务");
+    await expect(page.locator(".delta").first()).toBeVisible();
+    await task.fill("下一条任务");
+    await page.getByLabel("Interjection").fill("补充草稿");
+    await expect(task).toBeEditable();
+    await click("暂停");
+    await expect(page.locator(".phase").last()).toHaveText("Paused");
+    await click("插话");
+    await expect(page.locator(".user").last()).toContainText("补充草稿");
+    await click("继续");
+    await expect(page.locator(".phase").last()).not.toHaveText("Paused");
+    for (const [width, height] of [
+      [1440, 900],
+      [360, 800],
+    ]) {
+      await page.setViewportSize({ width, height });
+      for (const mode of ["light", "dark"]) {
+        if (
+          ((await page.locator("html").getAttribute("class")) || "").includes(
+            "dark",
+          ) !==
+          (mode === "dark")
+        )
+          await click(mode === "dark" ? "深色" : "浅色");
+        await expect(page.locator(".telemetry")).toBeInViewport();
+        await expect(task).toBeInViewport();
+        expect(
+          await page.evaluate(() => document.body.scrollWidth),
+        ).toBeLessThanOrEqual(width);
+        await page.screenshot({
+          path: "../target/room-" + width + "-" + mode + ".png",
+        });
+      }
+    }
+    await expect(page.locator(".telemetry")).toContainText("写锁 Executor", {
+      timeout: 15000,
+    });
+    await page.getByLabel("Interjection").fill("@Specialist");
+    await click("移交至 Specialist");
+    await expect(page.locator(".telemetry")).toContainText("写锁 Specialist");
+    await expect(
+      page.locator(".timeline").getByText("Done", { exact: true }),
+    ).toBeVisible({
+      timeout: 18000,
+    });
+    await expect(page.locator("details")).toHaveCount(1);
+    await page.locator("details summary").click();
+    await expect(page.locator("details[open]")).toHaveCount(1);
+    const thread = (await admin("state")).threads[0].thread;
+    const call = (name: string, args: object) => ({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: { name, arguments: args },
+    });
+    const res = await request.post(base + "/mcp", {
+      headers: { Authorization: "Bearer chaos-admin" },
+      data: call("thread_post", { thread, text: "MCP marker" }),
+    });
+    expect((await res.json()).result.isError).toBe(false);
+    const read = execFileSync(exe("libraport"), ["mcp"], {
+      input: JSON.stringify(call("thread_read", { thread })) + "\n",
+      env,
+      timeout: 5000,
+      encoding: "utf8",
+    });
+    expect(read).toContain("MCP marker");
+    await page.goto(base + "/gateway");
+    await login();
+    await click("签发密钥");
+    const key = await page.locator("code").innerText();
+    const headers = { Authorization: "Bearer " + key };
+    const r = await request.post(base + "/v1/chat/completions", {
+      headers,
+      data: {
+        model: "libraport/auto",
+        stream: true,
+        messages: [{ role: "user", content: "mock" }],
+      },
+    });
+    expect((await r.text()).includes("[DONE]")).toBeTruthy();
+    await click("吊销");
+    await page.getByRole("button", { name: /撤销/ }).click();
+    expect((await request.get(base + "/v1/models", { headers })).status()).toBe(
+      200,
+    );
+  } finally {
+    for (const child of [server, chaos])
+      if (child.exitCode === null)
+        await new Promise<void>((done) => {
+          child.once("exit", () => done());
+          child.kill();
+        });
+    rmSync(home, { recursive: true, force: true, maxRetries: 3 });
+  }
+});

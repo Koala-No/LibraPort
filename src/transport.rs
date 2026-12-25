@@ -1,0 +1,433 @@
+use crate::codec::{self, Codec, Lines, TOTAL};
+use anyhow::{Context, Result, ensure};
+use futures_util::{StreamExt, stream::BoxStream};
+use reqwest::{Client, Response, Url};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value as V, json};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+#[derive(Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct Channel {
+    pub name: String,
+    pub kind: String,
+    pub url: String,
+    pub model: String,
+    #[serde(skip_serializing)]
+    pub key: String,
+    pub price: f64,
+    pub models: Vec<String>,
+}
+impl Channel {
+    pub fn api(&self) -> bool {
+        matches!(self.kind.as_str(), "openai" | "anthropic")
+    }
+    fn request(&self, http: &Client, method: &str) -> Result<reqwest::RequestBuilder> {
+        let url = Url::parse(&self.url)?;
+        ensure!(
+            (url.scheme() == "https"
+                || url.scheme() == "http"
+                    && matches!(url.host_str(), Some("localhost" | "127.0.0.1")))
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.query().is_none()
+                && url.fragment().is_none(),
+            "invalid endpoint"
+        );
+        let target = format!("{}/{method}", self.url.trim_end_matches('/'));
+        let r = if method == "models" {
+            http.get(target)
+        } else {
+            http.post(target)
+        };
+        Ok(if self.kind == "anthropic" {
+            r.header("anthropic-version", "2023-06-01")
+                .header("x-api-key", &self.key)
+        } else {
+            r.bearer_auth(&self.key)
+        })
+    }
+}
+pub fn client() -> Result<Client> {
+    Ok(Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(5))
+        .read_timeout(Duration::from_secs(45))
+        .timeout(Duration::from_secs(300))
+        .build()?)
+}
+pub async fn read(mut response: Response) -> Result<V> {
+    let mut bytes = vec![];
+    while let Some(chunk) = response.chunk().await? {
+        ensure!(bytes.len() + chunk.len() <= TOTAL, "response limit");
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(serde_json::from_slice(&bytes)?)
+}
+pub async fn probe(http: &Client, c: &mut Channel) -> Result<()> {
+    ensure!(
+        !c.name.trim().is_empty() && c.name.len() <= 80 && c.price >= 0.,
+        "invalid channel"
+    );
+    match c.kind.as_str() {
+        "cli" => {
+            c.url = crate::host::probe(&c.model, &c.url).await?;
+        }
+        "mcp" => {
+            ensure!(!c.model.is_empty(), "missing client");
+        }
+        _ => {
+            ensure!(
+                c.api() && !c.key.is_empty() && !c.model.is_empty(),
+                "missing API settings"
+            );
+            let mut query = Vec::<(String, String)>::new();
+            c.models.clear();
+            for page in 1..=32 {
+                let res = c
+                    .request(http, "models")?
+                    .query(&query)
+                    .timeout(Duration::from_secs(12))
+                    .send()
+                    .await?;
+                ensure!(res.status().is_success(), "probe failed");
+                let data = read(res).await?;
+                let items = [
+                    &data["data"],
+                    &data["models"],
+                    &data["items"],
+                    &data["result"]["items"],
+                    &data,
+                ]
+                .into_iter()
+                .find_map(V::as_array)
+                .context("model list")?;
+                c.models.extend(
+                    items
+                        .iter()
+                        .filter_map(|v| v["id"].as_str().or(v["name"].as_str()).or(v.as_str()))
+                        .map(|id| id.trim_start_matches("models/").to_owned()),
+                );
+                ensure!(c.models.len() <= 20000, "catalog too large");
+                let next = if let Some(token) =
+                    data["nextPageToken"].as_str().filter(|s| !s.is_empty())
+                {
+                    ("pageToken", token.to_owned())
+                } else if let Some(cursor) = data["next_cursor"].as_str().filter(|s| !s.is_empty())
+                {
+                    ("cursor", cursor.to_owned())
+                } else if data["has_more"] == true {
+                    (
+                        "after",
+                        data["last_id"]
+                            .as_str()
+                            .or_else(|| items.last()?["id"].as_str())
+                            .context("cursor")?
+                            .to_owned(),
+                    )
+                } else if data["total_pages"].as_u64().is_some_and(|n| n > page) {
+                    ("page", (page + 1).to_string())
+                } else {
+                    break;
+                };
+                let params = vec![(next.0.to_owned(), next.1)];
+                ensure!(page < 32 && query != params, "catalog pagination limit");
+                query = params;
+            }
+            ensure!(c.models.contains(&c.model), "unknown model");
+        }
+    }
+    Ok(())
+}
+#[derive(Default, Clone)]
+pub struct Pool(Arc<Mutex<HashMap<String, (usize, Instant)>>>);
+#[derive(Default, Serialize)]
+pub struct Metrics {
+    pub attempts: Vec<V>,
+    pub usage: V,
+    pub ttft: u128,
+    pub channel: String,
+    pub price: f64,
+    pub status: u16,
+}
+pub type Stats = Arc<Mutex<Metrics>>;
+pub type Pump = BoxStream<'static, Result<String>>;
+fn accounting(usage: &V) -> V {
+    let mut result = V::Null;
+    for key in [
+        "prompt_tokens",
+        "completion_tokens",
+        "total_tokens",
+        "input_tokens",
+        "output_tokens",
+        "cache_creation_input_tokens",
+        "cache_read_input_tokens",
+        "reasoning_tokens",
+        "cached_tokens",
+    ] {
+        if usage[key].is_u64() {
+            result[key] = usage[key].clone();
+        }
+    }
+    for (group, key) in [
+        ("prompt_tokens_details", "cached_tokens"),
+        ("completion_tokens_details", "reasoning_tokens"),
+    ] {
+        if usage[group][key].is_u64() {
+            result[group][key] = usage[group][key].clone();
+        }
+    }
+    result
+}
+fn pump(mut r: Response, stream: bool, anth: bool, embedding: bool, stats: Stats) -> Pump {
+    Box::pin(async_stream::try_stream! {
+        let mut codec=Codec::default();
+        if !stream {
+            let v=read(r).await?;
+            let result=if embedding {
+                v["data"].as_array().context("bad embedding")?;
+                codec.usage=v["usage"].clone();
+                v
+            } else {
+                let chat=codec.normalize(v,false,anth)?;
+                chat["choices"][0]["message"].as_object().context("missing completion")?;
+                chat
+            };
+            if let Ok(mut m)=stats.lock(){m.usage=accounting(&codec.usage);}
+            yield result.to_string();
+        } else {
+            let mut lines=Lines::default();
+            let mut prelude=String::new();
+            let mut started=false;
+            while let Some(chunk)=r.chunk().await? {
+                for line in lines.feed(&chunk)? {
+                    if let Some(frame)=codec.sse(&line,anth)? {
+                        if let Ok(mut m)=stats.lock(){m.usage=accounting(&codec.usage);}
+                        if !started {
+                            let v:V=serde_json::from_str(frame.trim_start_matches("data: ").trim())?;
+                            let delta=&v["choices"][0]["delta"];
+                            started=["content","reasoning_content","refusal"].iter().any(|k|delta[*k].as_str().is_some_and(|x|!x.is_empty())) || delta["tool_calls"].is_array() || delta["function_call"].is_object() || !v["choices"][0]["finish_reason"].is_null();
+                            prelude.push_str(&frame);
+                            if prelude.len()>codec::FRAME {Err(anyhow::anyhow!("prelude too large"))?;}
+                            if !started {continue;}
+                            yield std::mem::take(&mut prelude);
+                        } else {yield frame;}
+                        if codec.done{return;}
+                    }
+                }
+            }
+            Err(anyhow::anyhow!("truncated stream"))?;
+        }
+    })
+}
+impl Pool {
+    pub fn cooldowns(&self) -> V {
+        let mut result = json!({});
+        if let Ok(entries) = self.0.lock() {
+            for (name, (_, until)) in entries.iter() {
+                result[name] = json!(until.saturating_duration_since(Instant::now()).as_secs());
+            }
+        }
+        result
+    }
+    pub async fn start(
+        &self,
+        http: &Client,
+        channels: Vec<Channel>,
+        body: V,
+        embedding: bool,
+        stats: Stats,
+    ) -> Result<Pump, u16> {
+        let start = Instant::now();
+        let mut last = 503;
+        for c in channels {
+            let t = Instant::now();
+            if self
+                .0
+                .lock()
+                .is_ok_and(|m| m.get(&c.name).is_some_and(|(_, until)| *until > t))
+            {
+                continue;
+            }
+            let anth = c.kind == "anthropic";
+            if anth && embedding {
+                continue;
+            }
+            let payload =
+                codec::dialect(body.clone(), &c.url, &c.model, anth).map_err(|_| 400u16)?;
+            let stream = payload["stream"] == true && !embedding;
+            let method = if embedding {
+                "embeddings"
+            } else if anth {
+                "messages"
+            } else {
+                "chat/completions"
+            };
+            let req = c.request(http, method).map_err(|_| 400u16)?.json(&payload);
+            let mut ready = None;
+            last = match req.send().await {
+                Ok(r) if r.status().is_success() => {
+                    let mut p = pump(r, stream, anth, embedding, stats.clone());
+                    match p.next().await {
+                        Some(Ok(first)) => {
+                            ready = Some(
+                                futures_util::stream::once(async move { Ok(first) })
+                                    .chain(p)
+                                    .boxed(),
+                            );
+                            200
+                        }
+                        _ => 502,
+                    }
+                }
+                Ok(r) => r.status().as_u16(),
+                Err(_) => 504,
+            };
+            if let Ok(mut m) = stats.lock() {
+                m.attempts
+                    .push(json!({"name":c.name,"status":last,"ms":t.elapsed().as_millis()}));
+                m.status = last;
+                m.channel = c.name.clone();
+                m.price = c.price;
+                if ready.is_some() {
+                    m.ttft = start.elapsed().as_millis();
+                }
+            }
+            if let Some(p) = ready {
+                if let Ok(mut m) = self.0.lock() {
+                    m.remove(&c.name);
+                }
+                return Ok(p);
+            }
+            if last != 429 && last < 500 {
+                return Err(last);
+            }
+            if let Ok(mut m) = self.0.lock() {
+                let n = m.get(&c.name).map_or(0, |(i, _)| (i + 1).min(2));
+                m.insert(
+                    c.name,
+                    (n, Instant::now() + Duration::from_secs([60, 300, 900][n])),
+                );
+            }
+        }
+        Err(last)
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{Router, routing::post};
+    #[tokio::test]
+    async fn chaos_disconnect() -> Result<()> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        struct Disconnect(tokio::sync::mpsc::Sender<()>);
+        impl Drop for Disconnect {
+            fn drop(&mut self) {
+                let _ = self.0.try_send(());
+            }
+        }
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<()>(1);
+        let router=Router::new().route("/chat/completions",post(move ||{
+            let guard=tx.clone();
+            async move {
+                axum::body::Body::from_stream(async_stream::stream!{
+                    let _guard=Disconnect(guard);
+                    yield Ok::<_,std::io::Error>("data: {\"choices\":[{\"delta\":{\"content\":\"A\"}}]}\n\n");
+                    std::future::pending::<()>().await;
+                })
+            }
+        }));
+        let task = tokio::spawn(async move { axum::serve(listener, router).await });
+        let c = Channel {
+            url: format!("http://{addr}"),
+            ..Default::default()
+        };
+        let stream = Pool::default()
+            .start(
+                &client()?,
+                vec![c],
+                json!({"stream":true}),
+                false,
+                Stats::default(),
+            )
+            .await
+            .map_err(|_| anyhow::anyhow!("start"))?;
+        assert!(rx.try_recv().is_err());
+        drop(stream);
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(3), rx.recv()).await?,
+            Some(())
+        );
+        task.abort();
+        Ok(())
+    }
+    #[tokio::test]
+    async fn chaos_first_byte() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut router = Router::new()
+            .route(
+                "/empty/chat/completions",
+                post(|| async {
+                    r#"data: {"choices":[{"delta":{"role":"assistant"}}]}
+
+"#
+                }),
+            )
+            .route(
+                "/a/chat/completions",
+                post(|| async { axum::http::StatusCode::TOO_MANY_REQUESTS }),
+            )
+            .route(
+                "/b/chat/completions",
+                post(|| async {
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n"
+                }),
+            );
+        for code in [400, 413, 415, 422, 503] {
+            router = router.route(
+                &format!("/{code}/chat/completions"),
+                post(move || async move { axum::http::StatusCode::from_u16(code).unwrap() }),
+            );
+        }
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let channels = ["a", "b"].map(|name| Channel {
+            name: name.into(),
+            url: format!("http://{addr}/{name}"),
+            ..Default::default()
+        });
+        for name in ["400", "413", "415", "422", "503", "empty"] {
+            let pool = Pool::default();
+            let mut chain = channels.to_vec();
+            chain[0].url = format!("http://{addr}/{name}");
+            let result = pool
+                .start(
+                    &client().unwrap(),
+                    chain,
+                    json!({"stream":true}),
+                    false,
+                    Stats::default(),
+                )
+                .await;
+            assert_eq!(result.is_err(), name.starts_with('4'));
+            assert_eq!(pool.0.lock().unwrap().is_empty(), name.starts_with('4'));
+        }
+        let stats = Stats::default();
+        let mut stream = Pool::default()
+            .start(
+                &client().unwrap(),
+                channels.to_vec(),
+                json!({"stream":true}),
+                false,
+                stats.clone(),
+            )
+            .await
+            .unwrap();
+        assert!(stream.next().await.unwrap().unwrap().contains("ok"));
+        assert_eq!(stats.lock().unwrap().attempts.len(), 2);
+    }
+}
