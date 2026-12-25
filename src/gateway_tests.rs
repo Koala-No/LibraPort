@@ -294,7 +294,9 @@ fn v05_quota_flush_restart() -> Result<()> {
     std::fs::create_dir(&dir)?;
     let path = dir.join("test.db");
     let db = Vault::open(&path)?;
+    let tiny = db.issue(&json!({}))?;
     db.tx(|tx| {
+        tx.execute("UPDATE policies SET daily=1e-12", [])?;
         tx.execute_batch(
             "DROP TRIGGER remove_strategy; DROP TABLE strategies; PRAGMA user_version=3;",
         )?;
@@ -309,6 +311,7 @@ fn v05_quota_flush_restart() -> Result<()> {
         );
         Ok(())
     })?;
+    assert!(db.reserve(field(&tiny, "key"), &V::Null).is_err());
     let mut keys = Vec::new();
     for policy in [
         json!({"quota":4}),

@@ -426,8 +426,8 @@ impl Vault {
             policy.spent = 0;
         }
         let mut hold = 0;
-        if policy.limit > 0 {
-            let available = policy.limit - policy.spent;
+        if let Some(limit) = policy.limit {
+            let available = limit - policy.spent;
             if available <= 0 {
                 return Err(reject(429, "rate or budget"));
             }
@@ -474,7 +474,7 @@ impl Vault {
         if policy.rpm > 0 {
             policy.recent.push_back(at);
         }
-        if policy.limit > 0 {
+        if policy.limit.is_some() {
             policy.spent += hold;
         }
         Ok(Ticket {
@@ -621,7 +621,7 @@ impl Drop for Ticket {
             if let Ok(mut live) = self.vault.2.lock() {
                 if let Some(key) = live.keys.get_mut(&self.digest)
                     && key.day == self.day
-                    && key.limit > 0
+                    && key.limit.is_some()
                 {
                     key.spent = key.spent.saturating_sub(self.hold).saturating_add(cost);
                 }

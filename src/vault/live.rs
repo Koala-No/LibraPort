@@ -34,7 +34,7 @@ pub(super) struct Policy {
     pub consumer: String,
     pub models: Vec<String>,
     pub rpm: i64,
-    pub limit: i64,
+    pub limit: Option<i64>,
     pub recent: VecDeque<i64>,
     pub day: i64,
     pub spent: i64,
@@ -95,14 +95,15 @@ impl Vault {
             let id: String = row.get(1)?;
             let day = now / 86400;
             let rpm: i64 = row.get(6)?;
-            let limit = (row.get::<_, f64>(7)? * 1e9).round() as i64;
+            let daily = row.get::<_, f64>(7)?;
+            let limit = (daily > 0.).then_some((daily * 1e9).round() as i64);
             let mut times = VecDeque::new();
             if rpm > 0 {
                 for t in recent.query_map(rusqlite::params![id, now - 60], |r| r.get(0))? {
                     times.push_back(t?);
                 }
             }
-            let committed = if limit > 0 {
+            let committed = if limit.is_some() {
                 spent.query_row(rusqlite::params![id, day * 86400], |r| r.get(0))?
             } else {
                 0
