@@ -165,7 +165,21 @@ impl Vault {
     pub fn change<T>(&self, f: impl FnOnce(&rusqlite::Transaction) -> Result<T>) -> Result<T> {
         let mut live = self.2.lock().ok().context("cache unavailable")?;
         self.flush()?;
-        let (value, next) = self.tx(|tx| Ok((f(tx)?, self.load(tx)?)))?;
+        let (value, mut next) = self.tx(|tx| Ok((f(tx)?, self.load(tx)?)))?;
+        // Reuse the cancellation flag only while the sealed configuration is unchanged.
+        let fresh = Arc::get_mut(&mut next.routes).context("shared new snapshot")?;
+        for old in &live.routes.channels {
+            if let Some(c) = fresh
+                .channels
+                .iter_mut()
+                .find(|c| c.name == old.name && c.revision == old.revision)
+            {
+                c.retired = old.retired.clone();
+            } else {
+                old.retired
+                    .store(true, std::sync::atomic::Ordering::Release);
+            }
+        }
         *live = next;
         Ok(value)
     }
@@ -286,6 +300,7 @@ impl Vault {
                 nonce.len() == 12 && row.get::<_, String>(0)? == c.name,
                 "invalid envelope"
             );
+            c.revision.copy_from_slice(&nonce);
             let key = cipher(&self.1)?
                 .decrypt(
                     Nonce::from_slice(&nonce),

@@ -12,6 +12,10 @@ use std::{
 #[derive(Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct Channel {
+    #[serde(skip)]
+    pub revision: [u8; 12],
+    #[serde(skip)]
+    pub retired: Arc<std::sync::atomic::AtomicBool>,
     pub name: String,
     pub kind: String,
     pub url: String,
@@ -397,8 +401,12 @@ impl Pool {
             };
         }
     }
-    fn enter<'a>(&'a self, name: &'a str) -> Option<Attempt<'a>> {
+    fn enter<'a>(&'a self, channel: &'a Channel) -> Option<Attempt<'a>> {
         let mut map = self.0.lock().ok()?;
+        if channel.retired.load(std::sync::atomic::Ordering::Acquire) {
+            return None;
+        }
+        let name = channel.name.as_str();
         let h = map.entry(name.into()).or_default();
         if h.probing || h.until.is_some_and(|t| t > Instant::now()) {
             return None;
@@ -464,7 +472,7 @@ impl Pool {
         let mut last = 503;
         for c in channels {
             let t = Instant::now();
-            let Some(attempt) = self.enter(&c.name) else {
+            let Some(attempt) = self.enter(&c) else {
                 continue;
             };
             let anth = c.kind == "anthropic";

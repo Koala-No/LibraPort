@@ -752,6 +752,7 @@ async fn v05_refresh_routes_and_keys() -> Result<()> {
         get(|| async { Json(json!({"data":[{"id":"mock"}]})) }),
     );
     tokio::spawn(async move { axum::serve(socket, app).await });
+    let mut first = Vec::new();
     for key in ["first", "rotated"] {
         operation(
             &h,
@@ -760,7 +761,22 @@ async fn v05_refresh_routes_and_keys() -> Result<()> {
         )
         .await?;
         assert_eq!(h.db.channels()?[0].key, key);
+        if key == "first" {
+            first = h.db.channels()?;
+        }
     }
+    let stale = h
+        .pool
+        .start(
+            &h.http,
+            first,
+            json!({"messages":[]}),
+            transport::Protocol::Chat,
+            transport::Stats::default(),
+        )
+        .await;
+    assert!(matches!(stale, Err(503)));
+    assert!(h.pool.health()["a"].is_null());
     operation(
         &h,
         "alias",
