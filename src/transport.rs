@@ -498,12 +498,14 @@ impl Pool {
                 "chat/completions"
             };
             let req = c.request(http, method).map_err(|_| 400u16)?.json(&payload);
+            if let Ok(mut m) = stats.lock() {
+                m.usage = V::Null;
+                m.channel = c.name.clone();
+                m.rates = c.rates();
+            }
             let mut ready = None;
             last = match req.send().await {
                 Ok(r) if r.status().is_success() => {
-                    if let Ok(mut m) = stats.lock() {
-                        m.usage = V::Null;
-                    }
                     let mut p = pump(r, stream, anth, protocol, stats.clone());
                     if translate {
                         let mut output = crate::output::Output::new(
@@ -534,8 +536,6 @@ impl Pool {
                 m.attempts
                     .push(json!({"name":c.name,"status":last,"ms":t.elapsed().as_millis()}));
                 m.status = last;
-                m.channel = c.name.clone();
-                m.rates = c.rates();
                 if ready.is_some() {
                     m.ttft = start.elapsed().as_millis();
                 }

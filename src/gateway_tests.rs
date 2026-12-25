@@ -184,9 +184,10 @@ async fn v03_trace_schema_and_repair() -> Result<()> {
         url: upstream,
         model: "mock".into(),
         key: "dummy".into(),
+        output_price: Some(10_000.),
         ..Default::default()
     })?;
-    hub.db.tx(|tx| {
+    hub.db.change(|tx| {
         tx.execute("INSERT INTO bindings VALUES('Judge','[\"local\"]')", [])?;
         Ok(())
     })?;

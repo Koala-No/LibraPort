@@ -688,15 +688,11 @@ async fn api(
     let begin = Instant::now();
     let stats = Stats::default();
     let rates = channel.rates();
-    let price = rates
-        .input
-        .max(rates.cached)
-        .max(rates.output)
-        .max(rates.reasoning);
-    let limit = if price > 0. {
-        ((*remaining * 1_000_000. / price) as usize)
-            .saturating_sub(prompt.len() + 64)
-            .min(4096)
+    let input_cost = rates.ceiling((prompt.len() + 64) as u64, 0);
+    ensure!(input_cost <= *remaining, Stop("Budget"));
+    let output_rate = rates.output.max(rates.reasoning);
+    let limit = if output_rate > 0. {
+        (((*remaining - input_cost) * 1_000_000. / output_rate) as usize).min(4096)
     } else {
         4096
     };
