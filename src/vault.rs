@@ -24,6 +24,9 @@ pub fn random<const N: usize>() -> Result<[u8; N]> {
 pub fn id() -> Result<String> {
     Ok(hex::encode(random::<16>()?))
 }
+pub fn digest(data: &[u8]) -> String {
+    hex::encode(Sha256::digest(data))
+}
 fn hash(s: &str) -> String {
     hex::encode(Sha256::digest(s))
 }
@@ -283,7 +286,7 @@ impl Vault {
             let (recent,spent,pending):(i64,f64,i64)=db.query_row("SELECT count(*) FILTER(WHERE started>unixepoch()-60),coalesce(sum(details->>'cost') FILTER(WHERE started>=unixepoch('now','start of day')),0),count(*) FILTER(WHERE details='{}') FROM ledger WHERE keyid=?",[&kid],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
             ensure!((rpm==0 || recent<rpm) && (daily==0. || spent<daily && pending==0),"rate or budget");
             db.execute("INSERT INTO ledger VALUES(?,?,unixepoch(),'{}')",params![request,kid])?;
-            db.execute("INSERT INTO samples SELECT id,expires,? FROM keys WHERE id=? AND expires>unixepoch()",params![body.to_string(),kid])?;
+            if !body.is_null(){db.execute("INSERT INTO samples SELECT id,expires,? FROM keys WHERE id=? AND expires>unixepoch()",params![body.to_string(),kid])?;}
             Ok((models,consumer))
         })?;
         Ok(Ticket {
@@ -310,7 +313,7 @@ impl Vault {
     }
     pub fn lease(&self, path: &str, thread: &str, writer: &str) -> Result<()> {
         self.tx(|db|{
-            let path=path.replace(char::from(92),"/").trim_end_matches('/').to_lowercase();
+            let path=path.replace(char::from(92),"/").trim_start_matches("//?/").trim_end_matches('/').to_lowercase();
             let conflicts:bool=db.query_row(
                 "SELECT EXISTS(SELECT 1 FROM leases WHERE thread<>? AND
                  (path=? OR instr(path||'/',?||'/')=1 OR instr(?||'/',path||'/')=1))",

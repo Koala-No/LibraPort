@@ -12,6 +12,14 @@ type Channel = {
   price: number;
 };
 type Snapshot = {
+  aliases: { name: string; chain: string[] }[];
+  samples: {
+    id: number;
+    keyid: string;
+    expires: number;
+    prompt: string;
+    truncated: boolean;
+  }[];
   cooldowns: Record<string, number>;
   channels: Channel[];
   roles: { role: string; chain: string[] }[];
@@ -27,6 +35,7 @@ type Snapshot = {
   threads: {
     thread: string;
     state: string;
+    isolated: boolean;
     hops: number;
     max_hops: number;
     started: number;
@@ -59,6 +68,8 @@ const empty: Snapshot = {
   threads: [],
   leases: [],
   ledger: [],
+  aliases: [],
+  samples: [],
   binary: "",
   workspace: "",
 };
@@ -159,6 +170,73 @@ function Picker({
     </div>
   );
 }
+const presets = [
+  ["OpenAI", "https://api.openai.com/v1", "gpt-4o-mini"],
+  ["Anthropic", "https://api.anthropic.com/v1", "claude-sonnet-4-6"],
+  [
+    "Google Gemini",
+    "https://generativelanguage.googleapis.com/v1beta/openai",
+    "gemini-2.5-flash",
+  ],
+  ["DeepSeek", "https://api.deepseek.com/v1", "deepseek-chat"],
+  [
+    "DashScope / 百炼",
+    "https://dashscope.aliyuncs.com/compatible-mode/v1",
+    "qwen-plus",
+  ],
+  ["Volcengine Ark", "https://ark.cn-beijing.volces.com/api/v3", "ep-"],
+  ["智谱 GLM", "https://open.bigmodel.cn/api/paas/v4", "glm-4-flash"],
+  ["Moonshot Kimi", "https://api.moonshot.cn/v1", "moonshot-v1-8k"],
+  ["OpenRouter", "https://openrouter.ai/api/v1", "openai/gpt-4o-mini"],
+  ["Local Ollama", "http://127.0.0.1:11434/v1", "llama3.2"],
+];
+function Card({ event, en }: { event: EventRow; en: boolean }) {
+  let fields: Record<string, unknown> = {};
+  try {
+    const parsed = JSON.parse(event.text.replace(/^```(?:json)?|```$/g, ""));
+    if (parsed && typeof parsed === "object") fields = parsed;
+  } catch {
+    /* Recovered events and plain text briefs have no JSON body. */
+  }
+  const title =
+    event.kind === "diff"
+      ? "Git diff"
+      : fields.specific_question || fields.question
+        ? "ConsultationBrief"
+        : "ExecutionBrief";
+  return (
+    <details className="brief">
+      <summary>
+        {event.kind === "diff"
+          ? en
+            ? "Changes"
+            : "工作树差异"
+          : en
+            ? "Handoff brief"
+            : "交接单"}{" "}
+        · {title}
+      </summary>
+      {Object.keys(fields).length
+        ? Object.entries(fields).map(([key, value]) => (
+            <div key={key}>
+              <strong>{key}</strong>
+              <pre>
+                {Array.isArray(value)
+                  ? value
+                      .map((v) =>
+                        typeof v === "string" ? v : JSON.stringify(v),
+                      )
+                      .join("\n")
+                  : typeof value === "string"
+                    ? value
+                    : JSON.stringify(value, null, 2)}
+              </pre>
+            </div>
+          ))
+        : event.text}
+    </details>
+  );
+}
 function App() {
   const [en, lang] = useState(localStorage.lang === "en-US");
   const [dark, theme] = useState(localStorage.theme !== "light");
@@ -191,6 +269,28 @@ function App() {
   const [probes, report] = useState<Probe[]>([]);
   const [secret, reveal] = useState("");
   const [kind, type] = useState("openai");
+  const [preset, fill] = useState<string[]>([]);
+  const [isolate, setIsolate] = useState(false);
+  const [alias, nameAlias] = useState("");
+  const [routeChain, setChain] = useState<string[]>([]);
+  const palette = useRef<HTMLDialogElement>(null);
+  const [query, search] = useState("");
+  useEffect(() => {
+    const toggle = (e: KeyboardEvent) => {
+      if (
+        (e.ctrlKey || e.metaKey) &&
+        e.key.toLowerCase() === "k" &&
+        palette.current
+      ) {
+        e.preventDefault();
+        search("");
+        if (palette.current.open) palette.current.close();
+        else palette.current.showModal();
+      }
+    };
+    window.addEventListener("keydown", toggle);
+    return () => window.removeEventListener("keydown", toggle);
+  }, []);
   const [chain, bind] = useState<string[]>([]);
   const [seat, role] = useState("Judge");
   const [undo, pending] = useState<{
@@ -385,6 +485,7 @@ function App() {
       const r = await api<{ thread: string }>("dispatch_task", {
         text: goal + (reply === "Auto" ? "" : "\nReply in " + reply),
         workspace,
+        isolate,
         writer,
       });
       select(r.thread);
@@ -556,6 +657,14 @@ function App() {
           choices={["Auto", "中文", "English"]}
           onChange={output}
         />
+        <label className="isolate">
+          <input
+            type="checkbox"
+            checked={isolate}
+            onChange={(e) => setIsolate(e.target.checked)}
+          />
+          {t("隔离工作树", "Isolate")}
+        </label>
         <button className="primary" onClick={send}>
           {t("发起任务", "Start task")}
         </button>
@@ -660,11 +769,8 @@ function App() {
             <p key={e.seq}>
               {e.role} · {e.text}
             </p>
-          ) : e.kind === "brief" ? (
-            <details key={e.seq}>
-              <summary>{t("交接单", "Handoff brief")}</summary>
-              {e.text}
-            </details>
+          ) : e.kind === "brief" || e.kind === "diff" ? (
+            <Card key={e.seq} event={e} en={en} />
           ) : (
             <article
               key={e.seq}
@@ -675,6 +781,48 @@ function App() {
               <div>{e.text}</div>
             </article>
           ),
+        )}
+        {current?.isolated && !active && (
+          <div className="actions">
+            <button
+              onClick={() =>
+                api("apply", { id: thread })
+                  .then(() => {
+                    refresh();
+                    notify(
+                      t(
+                        "已应用补丁并移除工作树",
+                        "Applied and removed worktree",
+                      ),
+                    );
+                  })
+                  .catch(() =>
+                    notify(
+                      t(
+                        "请检查补丁是否为空、已变化或与工作区冲突。",
+                        "Check for empty, changed or conflicting patch.",
+                      ),
+                    ),
+                  )
+              }
+            >
+              {t("应用补丁到主工作区", "Apply patch to workspace")}
+            </button>
+            <button
+              onClick={() =>
+                remove(
+                  "discard",
+                  thread,
+                  t(
+                    "丢弃隔离修改并移除工作树",
+                    "Discard changes and remove worktree",
+                  ),
+                )
+              }
+            >
+              {t("丢弃并移除工作树", "Discard worktree")}
+            </button>
+          </div>
         )}
         {current?.state === "NeedsHuman" && (
           <button onClick={setup}>
@@ -771,7 +919,7 @@ function App() {
                   "delete",
                   c.name,
                   t(
-                    "删除通道及引用它的席位绑定",
+                    "删除通道及引用它的席位绑定和别名",
                     "Delete channel and dependent bindings",
                   ),
                 )
@@ -781,7 +929,22 @@ function App() {
             </button>
           </div>
         ))}
+        <div className="actions presets">
+          {presets.map((p) => (
+            <button
+              className={p[0] === preset[0] ? "selected" : ""}
+              key={p[0]}
+              onClick={() => {
+                type(p[0] === "Anthropic" ? "anthropic" : "openai");
+                fill([...p]);
+              }}
+            >
+              {p[0]}
+            </button>
+          ))}
+        </div>
         <form
+          key={preset[0] || "manual"}
           onSubmit={async (e) => {
             e.preventDefault();
             const f = e.currentTarget;
@@ -793,6 +956,7 @@ function App() {
                 price: Number(data.price || 0),
               });
               f.reset();
+              fill([]);
               refresh();
               notify(t("探测通过，通道已保存", "Channel verified and saved"));
             } catch {
@@ -808,12 +972,14 @@ function App() {
           />
           <input
             name="name"
+            defaultValue={preset[0] || ""}
             required
             placeholder={t("通道名，同名更新", "Name, reuse to edit")}
           />
           {kind !== "mcp" && (
             <input
               name="url"
+              defaultValue={preset[1] || ""}
               required={kind !== "cli"}
               placeholder={
                 kind === "cli"
@@ -824,6 +990,7 @@ function App() {
           )}
           <input
             name="model"
+            defaultValue={preset[2] || ""}
             required
             placeholder={
               kind === "cli"
@@ -837,6 +1004,7 @@ function App() {
             <>
               <input
                 name="key"
+                defaultValue={preset[0] === "Local Ollama" ? "ollama" : ""}
                 type="password"
                 autoComplete="off"
                 placeholder="API Key"
@@ -903,6 +1071,78 @@ function App() {
           }
         >
           {t("确认并切换", "Confirm and switch")}
+        </button>
+      </section>
+      <section>
+        <h2>{t("模型别名", "Model aliases")}</h2>
+        {snap.aliases.map((a) => (
+          <div className="row" key={a.name}>
+            <button
+              onClick={() => {
+                nameAlias(a.name);
+                setChain(a.chain);
+              }}
+            >
+              {a.name} · {a.chain.join(" → ")}
+            </button>
+            <button
+              onClick={() =>
+                remove(
+                  "unalias",
+                  a.name,
+                  t("移除此路由别名", "Remove route alias"),
+                )
+              }
+            >
+              {t("删除", "Delete")}
+            </button>
+          </div>
+        ))}
+        <input
+          value={alias}
+          placeholder={t("别名，例如 team/coding", "Alias, e.g. team/coding")}
+          onChange={(e) => nameAlias(e.target.value)}
+        />
+        <div className="actions">
+          {snap.channels
+            .filter((c) => ["openai", "anthropic"].includes(c.kind))
+            .map((c) => (
+              <button
+                key={c.name}
+                className={routeChain.includes(c.name) ? "selected" : ""}
+                onClick={() =>
+                  setChain(
+                    routeChain.includes(c.name)
+                      ? routeChain.filter((n) => n !== c.name)
+                      : [...routeChain, c.name],
+                  )
+                }
+              >
+                {c.name}
+              </button>
+            ))}
+        </div>
+        <p>
+          {routeChain.join(" → ") ||
+            t(
+              "按主备顺序选择 API 通道",
+              "Select API channels in fallback order",
+            )}
+        </p>
+        <button
+          onClick={() => {
+            if (!routeChain.length) return setup();
+            api("alias", { id: alias.trim(), chain: routeChain })
+              .then(() => {
+                refresh();
+                nameAlias("");
+                setChain([]);
+                notify(t("别名已更新", "Alias saved"));
+              })
+              .catch(fail);
+          }}
+        >
+          {t("确认并保存别名", "Confirm and save alias")}
         </button>
       </section>
       {snippets.map(([name, code]) => (
@@ -1042,6 +1282,25 @@ function App() {
       })}
     </>
   );
+  const samples = snap.samples.filter((s) => s.expires * 1000 > clock);
+  const commands = [
+    ...links,
+    ["probe", t("一键探测", "Probe all")],
+    ...snap.threads.map((r) => [
+      "/threads/" + r.thread,
+      r.state + " · " + r.thread,
+    ]),
+  ].filter(([, name]) => name.toLowerCase().includes(query.toLowerCase()));
+  const jump = (dest: string) => {
+    palette.current?.close();
+    if (dest === "probe") {
+      go("/switchboard");
+      probe();
+      return;
+    }
+    if (dest.startsWith("/threads/")) select(dest.slice(9));
+    go(dest);
+  };
   const pages: Record<string, ReactNode> = {
     "/switchboard": connections,
     "/keys": keys,
@@ -1050,13 +1309,22 @@ function App() {
         <section key={i}>
           <div className="row">
             <strong>
-              {m.consumer} · {m.channel}
+              {[m.consumer, m.channel].filter(Boolean).join(" · ") ||
+                t("模型目录", "Models")}
             </strong>
             {status(String(m.status), m.status === 200)}
           </div>
           <p>
-            TTFT {m.ttft} ms · TPOT {m.tpot} ms · {m.ms} ms ·{" "}
-            {t("切备", "Hops")} {m.hops} · {t("估价", "Cost")} {m.cost}
+            {[
+              ["TTFT", m.ttft, " ms"],
+              ["TPOT", m.tpot, " ms"],
+              [t("总计", "Total"), m.ms, " ms"],
+              [t("切备", "Hops"), m.hops, ""],
+              [t("估价", "Cost"), m.cost, ""],
+            ]
+              .filter(([, n]) => Number.isFinite(n))
+              .map(([label, n, unit]) => `${label} ${n}${unit}`)
+              .join(" · ")}
           </p>
           <pre>
             {m.attempts
@@ -1074,6 +1342,32 @@ function App() {
   pages["/gateway"] = (
     <>
       {keys}
+      <section>
+        <details className="samples">
+          <summary>
+            {t("有效采样", "Active samples")} · {samples.length}
+          </summary>
+          {samples.map((s) => (
+            <article key={s.id}>
+              <strong>
+                #{s.keyid.slice(0, 8)} · {Math.ceil(s.expires - clock / 1000)} s
+              </strong>
+              <pre>
+                {s.prompt}
+                {s.truncated ? "…" : ""}
+              </pre>
+            </article>
+          ))}
+          {!samples.length && (
+            <p>
+              {t(
+                "开启采样后，发送请求即可查看。",
+                "Enable sampling and send a request.",
+              )}
+            </p>
+          )}
+        </details>
+      </section>
       <h2>{t("请求账本", "Ledger")}</h2>
       {pages["/ledger"]}
     </>
@@ -1099,6 +1393,32 @@ function App() {
     );
   return (
     <>
+      <dialog className="palette" ref={palette}>
+        <input
+          autoFocus
+          aria-label="Quick switch"
+          value={query}
+          onChange={(e) => search(e.target.value)}
+          placeholder={t(
+            "搜索页面、会话或探测",
+            "Find a view, thread or probe",
+          )}
+          onKeyDown={(e) => {
+            if (
+              e.key === "Enter" &&
+              !e.nativeEvent.isComposing &&
+              commands.length
+            )
+              jump(commands[0][0]);
+          }}
+        />
+        {commands.map(([dest, name]) => (
+          <button key={dest} onClick={() => jump(dest)}>
+            {name}
+          </button>
+        ))}
+        <button onClick={() => palette.current?.close()}>Esc</button>
+      </dialog>
       <header>
         <Brand dark={dark} home={() => go("/")} />
         <div className="actions">

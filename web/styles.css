@@ -506,3 +506,57 @@ code {
     padding: 5px 10px;
   }
 }
+.palette {
+  margin: 12vh auto;
+  width: min(92vw, 520px);
+  max-height: 70dvh;
+  padding: 14px;
+  border: 1px solid var(--edge);
+  border-radius: 10px;
+  color: var(--text);
+  background: var(--surface);
+}
+.palette::backdrop {
+  background: #03071299;
+}
+.palette button {
+  display: block;
+  width: 100%;
+  text-align: left;
+  margin-top: 6px;
+  overflow-wrap: anywhere;
+}
+.presets {
+  margin-block: 12px;
+  flex-wrap: wrap;
+}
+.presets button {
+  border-radius: 18px;
+  font-size: 12px;
+}
+.isolate {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  white-space: nowrap;
+}
+.compose .isolate input {
+  width: 15px;
+  height: 15px;
+}
+.brief pre,
+.samples pre {
+  max-height: 320px;
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+.brief strong,
+.samples strong {
+  color: var(--accent);
+}
+.samples summary,
+.brief summary {
+  cursor: pointer;
+  font-weight: 600;
+}

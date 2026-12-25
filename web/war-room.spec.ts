@@ -11,41 +11,67 @@ test.use({
   channel: windows ? "chrome" : undefined,
   viewport: { width: 1440, height: 900 },
 });
-test("Chaos relay and shared gateway", async ({ page, request }) => {
-  test.setTimeout(65000);
-  const home = mkdtempSync(join(tmpdir(), "libraport-"));
-  const env = {
-    ...process.env,
-    LIBRAPORT_BIND: "127.0.0.1:18787",
-    LIBRAPORT_ADMIN_TOKEN: "chaos-admin",
-    LIBRAPORT_DATA_DIR: home,
-    LIBRAPORT_WEB: resolve("dist"),
+const chaosTest = test.extend<{
+  fixture: {
+    admin: (op: string, data?: object) => Promise<any>;
+    env: NodeJS.ProcessEnv;
   };
-  const chaos = spawn(exe("examples/chaos"), [], { stdio: "inherit" });
-  const server = spawn(exe("libraport"), ["serve"], { env, stdio: "inherit" });
-  const admin = async (op: string, data = {}) => {
-    const response = await request.post(base + "/api/admin/" + op, {
-      headers: { Authorization: "Bearer chaos-admin" },
-      data,
+}>({
+  fixture: async ({ request }, use) => {
+    test.setTimeout(65000);
+    const home = mkdtempSync(join(tmpdir(), "libraport-"));
+    const env = {
+      ...process.env,
+      LIBRAPORT_BIND: "127.0.0.1:18787",
+      LIBRAPORT_ADMIN_TOKEN: "chaos-admin",
+      LIBRAPORT_DATA_DIR: home,
+      LIBRAPORT_WEB: resolve("dist"),
+    };
+    const chaos = spawn(exe("examples/chaos"), [], { stdio: "inherit" });
+    const server = spawn(exe("libraport"), ["serve"], {
+      env,
+      stdio: "inherit",
     });
-    expect(response.ok(), op).toBeTruthy();
-    return response.json();
-  };
-  try {
-    await expect
-      .poll(async () => {
-        if (server.exitCode !== null || chaos.exitCode !== null)
-          throw Error("Test ports unavailable");
-        return Promise.all(
-          [base, "http://127.0.0.1:18789/v1/models"].map((url) =>
-            request
-              .get(url)
-              .then((r) => r.status())
-              .catch(() => 0),
-          ),
-        );
-      })
-      .toEqual([200, 200]);
+    const admin = async (op: string, data = {}) => {
+      const response = await request.post(base + "/api/admin/" + op, {
+        headers: { Authorization: "Bearer chaos-admin" },
+        data,
+      });
+      expect(response.ok(), op).toBeTruthy();
+      return response.json();
+    };
+    try {
+      await expect
+        .poll(async () => {
+          if (server.exitCode !== null || chaos.exitCode !== null)
+            throw Error("Test ports unavailable");
+          return Promise.all(
+            [base, "http://127.0.0.1:18789/v1/models"].map((url) =>
+              request
+                .get(url)
+                .then((r) => r.status())
+                .catch(() => 0),
+            ),
+          );
+        })
+        .toEqual([200, 200]);
+      await use({ admin, env });
+    } finally {
+      for (const child of [server, chaos])
+        if (child.exitCode === null)
+          await new Promise<void>((done) => {
+            child.once("exit", () => done());
+            child.kill();
+          });
+      rmSync(home, { recursive: true, force: true, maxRetries: 3 });
+    }
+  },
+});
+chaosTest(
+  "Chaos relay and shared gateway",
+  async ({ page, request, fixture }) => {
+    const { admin, env } = fixture;
+
     const health = JSON.parse(
       execFileSync(exe("libraport"), ["doctor", "--json"], {
         env,
@@ -181,13 +207,78 @@ test("Chaos relay and shared gateway", async ({ page, request }) => {
     expect((await request.get(base + "/v1/models", { headers })).status()).toBe(
       200,
     );
-  } finally {
-    for (const child of [server, chaos])
-      if (child.exitCode === null)
-        await new Promise<void>((done) => {
-          child.once("exit", () => done());
-          child.kill();
+  },
+);
+chaosTest(
+  "gateway telemetry and sampling",
+  async ({ page, request, fixture }) => {
+    const { admin, env } = fixture;
+    await admin("save", {
+      name: "Chaos",
+      kind: "openai",
+      url: "http://127.0.0.1:18789/v1",
+      model: "mock",
+      key: "dummy",
+    });
+    await admin("bind", { role: "Judge", chain: ["Chaos"] });
+    await admin("dispatch_task", { text: "mock" });
+    const { key } = await admin("issue", { consumer: "local" });
+    await page.goto(base + "/switchboard");
+    await page.getByLabel("管理员令牌").fill("chaos-admin");
+    await page.getByRole("button", { name: "连接", exact: true }).click();
+    await page.getByText("Anthropic", { exact: true }).click();
+    await expect(page.locator("[name=url]")).toHaveValue(
+      "https://api.anthropic.com/v1",
+    );
+    await page.keyboard.press("Control+k");
+    await page.getByRole("dialog").getByText("密钥与账本").click();
+    await page.getByText("采样请求正文 5 分钟").click();
+    await expect(page.getByText("停止并清除采样")).toBeVisible();
+    const r = await request.post(base + "/v1/responses", {
+      headers: { Authorization: "Bearer " + key },
+      data: { model: "mock", input: "sample marker" },
+    });
+    expect(r.ok()).toBeTruthy();
+    await page.locator(".samples summary").click();
+    await expect(page.locator(".samples pre")).toContainText("sample marker");
+    const row = page
+      .locator("section")
+      .filter({ hasText: "room:Judge" })
+      .first();
+    await expect(row).toContainText(
+      /TTFT \d+ ms · TPOT \d+ ms · 总计 \d+ ms · 切备 0/,
+    );
+    for (const [width, height] of [
+      [1440, 900],
+      [360, 800],
+    ]) {
+      await page.setViewportSize({ width, height });
+      for (const mode of ["dark", "light"]) {
+        if (
+          (await page
+            .locator("html")
+            .evaluate((el) => el.classList.contains("dark"))) !==
+          (mode === "dark")
+        )
+          await page
+            .getByText(mode === "dark" ? "深色" : "浅色", { exact: true })
+            .click();
+        await page
+          .locator(".samples")
+          .evaluate((el) => el.scrollIntoView({ block: "start" }));
+        await expect(row).toBeInViewport();
+        await expect(page.locator(".samples pre")).toBeInViewport();
+        expect(
+          await page
+            .locator(".page")
+            .evaluate((el) => el.scrollWidth <= el.clientWidth),
+        ).toBe(true);
+        await page.screenshot({
+          path: `../target/gateway-${width}-${mode}.png`,
         });
-    rmSync(home, { recursive: true, force: true, maxRetries: 3 });
-  }
-});
+      }
+    }
+    await page.getByText("停止并清除采样").click();
+    await expect(page.locator(".samples pre")).toHaveCount(0);
+  },
+);

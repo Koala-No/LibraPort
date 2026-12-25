@@ -18,6 +18,9 @@ use tokio::sync::mpsc;
 pub const ROLES: [&str; 4] = ["Judge", "Planner", "Executor", "Specialist"];
 #[derive(Default)]
 pub struct Room {
+    pub isolated: bool,
+    pub resolving: bool,
+    pub patch: Option<String>,
     pub events: VecDeque<V>,
     pub pending: V,
     pub state: String,
@@ -31,6 +34,7 @@ pub struct Room {
 }
 #[derive(Clone)]
 pub struct Hub {
+    pub data: PathBuf,
     pub db: Vault,
     pub changed: tokio::sync::broadcast::Sender<String>,
     pub http: reqwest::Client,
@@ -44,6 +48,7 @@ pub fn field<'a>(v: &'a V, k: &str) -> &'a str {
 impl Hub {
     pub fn new(db: Vault) -> Result<Self> {
         Ok(Self {
+            data: std::env::current_dir()?.join(".libraport"),
             db,
             http: crate::transport::client()?,
             changed: tokio::sync::broadcast::channel(256).0,
@@ -82,7 +87,11 @@ impl Hub {
         room.apply(&meta);
         let _ = self.changed.send(id.to_owned());
         let mut event = meta;
-        event["text"] = json!(clip(text, 16384));
+        event["text"] = json!(if kind == "diff" {
+            text
+        } else {
+            clip(text, 16384)
+        });
         if kind == "delta" {
             if let Some(last) = room.events.back_mut().filter(|e| {
                 e["kind"] == "delta"
@@ -105,7 +114,7 @@ impl Hub {
         Ok(V::Array(
             self.rooms()?
                 .iter()
-                .map(|(id, r)| json!({"thread":id,"state":r.state,"started":r.started,"updated":r.updated,"cost":costs.iter().find(|v|v["owner"]==*id).map(|v|&v["cost"]),"hops":r.hops,"max_hops":r.max_hops,"seq":r.seq,"pending":r.pending}))
+                .map(|(id, r)| json!({"thread":id,"isolated":r.isolated,"state":r.state,"started":r.started,"updated":r.updated,"cost":costs.iter().find(|v|v["owner"]==*id).map(|v|&v["cost"]),"hops":r.hops,"max_hops":r.max_hops,"seq":r.seq,"pending":r.pending}))
                 .collect(),
         ))
     }
@@ -137,6 +146,13 @@ impl Hub {
         let timeout = args["seconds"].as_u64().unwrap_or(900).clamp(1, 7200);
         let budget = args["budget"].as_f64().unwrap_or(2.0);
         ensure!(budget > 0., "budget");
+        let isolated = args["isolate"] == true;
+        if isolated {
+            ensure!(
+                dir.ancestors().any(|p| p.join(".git").exists()),
+                "Git repository required"
+            );
+        }
         let job = Job {
             hub: self.clone(),
             id: id.clone(),
@@ -152,6 +168,8 @@ impl Hub {
         self.rooms()?.insert(
             id.clone(),
             Room {
+                isolated,
+                state: "Triaging".into(),
                 max_hops: job.judge.max_hops,
                 control: Some(tx),
                 ..Room::default()
@@ -159,7 +177,7 @@ impl Hub {
         );
         self.emit(&id, "User", "task", goal)?;
         tokio::spawn(async move {
-            job.run(timeout).await;
+            job.run(timeout, isolated).await;
         });
         Ok(json!({"thread":id}))
     }
@@ -234,8 +252,34 @@ struct Job {
     history: HashMap<String, String>,
 }
 impl Job {
-    async fn run(mut self, seconds: u64) {
-        let result = tokio::time::timeout(Duration::from_secs(seconds), self.relay()).await;
+    async fn run(mut self, seconds: u64, isolated: bool) {
+        let result = tokio::time::timeout(Duration::from_secs(seconds), async {
+            if isolated {
+                self.dir = crate::worktree::create(&self.hub, &self.id, &self.dir).await?;
+            }
+            self.relay().await
+        })
+        .await;
+        if isolated {
+            let stopped = matches!(&result,Ok(Err(e)) if e.downcast_ref::<Stop>().is_some_and(|s|s.0=="Stopped"));
+            if stopped || !self.dir.starts_with(self.hub.data.join("worktrees")) {
+                if crate::worktree::remove(&self.hub, &self.id).await.is_err() {
+                    let _ = self
+                        .hub
+                        .emit(&self.id, "Git", "diagnosis", "工作树创建或清理失败");
+                }
+            } else if crate::worktree::snapshot(&self.hub, &self.id)
+                .await
+                .is_err()
+            {
+                let _ = self.hub.emit(
+                    &self.id,
+                    "Git",
+                    "diagnosis",
+                    "差异超限或无法读取，请检查工作树",
+                );
+            }
+        }
         let _ = self.hub.db.release(&self.id);
         let state = if matches!(result, Ok(Ok(()))) && self.judge.phase == Done {
             "Done"
@@ -311,7 +355,11 @@ impl Job {
             self.hub.emit(
                 &self.id,
                 &seat,
-                "phase",
+                if execution_brief && !paused {
+                    "activity"
+                } else {
+                    "phase"
+                },
                 if paused {
                     "Paused"
                 } else if execution_brief {
@@ -343,7 +391,7 @@ impl Job {
                             execution_brief = false;
                             paused = false;
                         }
-                        "consult" => {
+                        action if action=="consult"||field(&message,"text").split_whitespace().next().is_some_and(|s|s.eq_ignore_ascii_case("@specialist")) => {
                             self.hub.db.release(&self.id)?;
                             self.judge.advance(false, true, None);
                             execution_brief = false;
@@ -456,7 +504,7 @@ async fn call(
     remaining: &mut f64,
 ) -> Result<String> {
     let channels = hub.db.chain(seat).map_err(|_| Stop("Configure role"))?;
-    for channel in channels {
+    for (hops, channel) in channels.into_iter().enumerate() {
         hub.emit(id, seat, "channel", &channel.name)?;
         let mut started = false;
         let result = match channel.kind.as_str() {
@@ -495,7 +543,7 @@ async fn call(
                 {
                     let mut rooms = hub.rooms()?;
                     let r = rooms.get_mut(id).context("thread")?;
-                    r.pending = json!({"ticket":vault::id()?,"client":channel.model,"role":seat,"write":write,"prompt":prompt});
+                    r.pending = json!({"ticket":vault::id()?,"client":channel.model,"role":seat,"write":write,"workspace":dir,"prompt":prompt});
                     hub.db.ticket(id, "offered", &r.pending)?;
                     r.reply = Some(tx);
                 }
@@ -512,7 +560,19 @@ async fn call(
                     _ => Err(anyhow::anyhow!("session timeout")),
                 }
             }
-            _ => api(hub, id, seat, channel, prompt, remaining, &mut started).await,
+            _ => {
+                api(
+                    hub,
+                    id,
+                    seat,
+                    channel,
+                    prompt,
+                    remaining,
+                    hops,
+                    &mut started,
+                )
+                .await
+            }
         };
         if result.is_ok() || started || result.as_ref().is_err_and(|e| e.is::<Stop>()) {
             return result;
@@ -527,8 +587,10 @@ async fn api(
     channel: Channel,
     prompt: &str,
     remaining: &mut f64,
+    hops: usize,
     started: &mut bool,
 ) -> Result<String> {
+    let begin = Instant::now();
     let stats = Stats::default();
     let price = channel.price;
     let limit = if price > 0. {
@@ -540,38 +602,57 @@ async fn api(
     };
     ensure!(limit > 0, Stop("Budget"));
     let body = json!({"messages":[{"role":"user","content":prompt}],"stream":true,"stream_options":{"include_usage":true},"max_tokens":limit});
-    let mut pump = hub
-        .pool
-        .start(&hub.http, vec![channel], body, false, stats.clone())
-        .await
-        .map_err(|_| anyhow::anyhow!("upstream"))?;
     let mut answer = String::new();
-    while let Some(frame) = pump.next().await {
-        let frame = frame?;
-        *started = true;
-        for line in frame.lines() {
-            let Some(data) = line.strip_prefix("data: ") else {
-                continue;
-            };
-            if data.trim() == "[DONE]" {
-                break;
-            }
-            let value: V = serde_json::from_str(data)?;
-            if let Some(text) = value["choices"][0]["delta"]["content"].as_str() {
-                answer.push_str(text);
-                hub.emit(id, seat, "delta", text)?;
+    let result: Result<()> = async {
+        let mut pump = hub
+            .pool
+            .start(
+                &hub.http,
+                vec![channel],
+                body,
+                crate::transport::Protocol::Chat,
+                stats.clone(),
+            )
+            .await
+            .map_err(|_| anyhow::anyhow!("upstream"))?;
+        while let Some(frame) = pump.next().await {
+            let frame = frame?;
+            *started = true;
+            for line in frame.lines() {
+                let Some(data) = line.strip_prefix("data: ") else {
+                    continue;
+                };
+                if data.trim() == "[DONE]" {
+                    break;
+                }
+                let value: V = serde_json::from_str(data)?;
+                if let Some(text) = value["choices"][0]["delta"]["content"].as_str() {
+                    answer.push_str(text);
+                    hub.emit(id, seat, "delta", text)?;
+                }
             }
         }
+        Ok(())
     }
+    .await;
     let m = stats.lock().map_err(|_| anyhow::anyhow!("metrics"))?;
-    let cost = if m.usage.is_null() {
+    let cost = if !*started {
+        0.
+    } else if m.usage.is_null() {
         (answer.len() + prompt.len()) as f64 * price / 1e6
     } else {
         vault::cost(&m.usage, price)
     };
     *remaining -= cost;
-    hub.db.tx(|db|{db.execute("INSERT INTO ledger VALUES(?,?,unixepoch(),?)",rusqlite::params![vault::id()?,id,json!({"channel":m.channel,"usage":m.usage,"ttft":m.ttft,"cost":cost,"attempts":m.attempts,"status":m.status}).to_string()])?;Ok(())})?;
+    let ms = begin.elapsed().as_millis();
+    let tokens = m.usage["completion_tokens"]
+        .as_u64()
+        .or(m.usage["output_tokens"].as_u64())
+        .unwrap_or(answer.len().div_ceil(4) as u64);
+    let tpot = ms.saturating_sub(m.ttft) / u128::from(tokens.saturating_sub(1).max(1));
+    hub.db.tx(|db|{db.execute("INSERT INTO ledger VALUES(?,?,unixepoch(),?)",rusqlite::params![vault::id()?,id,json!({"consumer":format!("room:{seat}"),"ms":ms,"tpot":tpot,"hops":hops,"channel":m.channel,"usage":m.usage,"ttft":m.ttft,"cost":cost,"attempts":m.attempts,"status":if result.is_err()&&m.status<=200{502}else{m.status}}).to_string()])?;Ok(())})?;
     ensure!(*remaining >= 0., Stop("Budget"));
+    result?;
     ensure!(!answer.is_empty(), "empty response");
     Ok(answer)
 }
@@ -600,9 +681,11 @@ impl Hub {
                 if meta["kind"]=="cleared" {rooms.remove(&id);continue;}
                 if !meta["seq"].is_u64(){continue;}
                 let room=rooms.entry(id).or_default();
+                if meta["state"]=="ExecutionBrief" {meta["state"]=json!("Executing");meta["kind"]=json!("activity");}
+                if meta["state"]==""{meta["state"]=json!("Triaging");}
                 room.apply(&meta);
                 if meta["kind"]=="delta" {continue;}
-                meta["text"]=if meta["kind"]=="phase"{meta["state"].clone()}else{json!("[metadata]")};
+                meta["text"]=if meta["kind"]=="phase"{meta["state"].clone()}else{json!(match field(&meta,"kind"){"task"=>"已发起任务","channel"=>"已选择通道","brief"=>"已生成交接单","answer"=>"席位已回复","post"=>"用户已补充说明","activity"=>"正在整理执行交接单","diff"=>"已生成工作树差异","diagnosis"=>"已生成诊断","interrupted"=>"服务重启中断了接力","applied"=>"补丁已应用","discarded"=>"已丢弃隔离工作树","stop"=>"已停止任务","transfer"=>"已移交写锁","consult"=>"已请求会诊",_=>"已记录会话操作"})};
                 room.events.push_back(meta);
                 if room.events.len()>256 {room.events.pop_front();}
             }

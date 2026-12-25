@@ -93,6 +93,9 @@ pub async fn probe(http: &Client, c: &mut Channel) -> Result<()> {
                     .timeout(Duration::from_secs(12))
                     .send()
                     .await?;
+                if matches!(res.status().as_u16(), 404 | 405 | 501) {
+                    break;
+                }
                 ensure!(res.status().is_success(), "probe failed");
                 let data = read(res).await?;
                 let items = [
@@ -137,7 +140,59 @@ pub async fn probe(http: &Client, c: &mut Channel) -> Result<()> {
                 ensure!(page < 32 && query != params, "catalog pagination limit");
                 query = params;
             }
-            ensure!(c.models.contains(&c.model), "unknown model");
+            if !c.models.contains(&c.model) {
+                let anth = c.kind == "anthropic";
+                let prefer_embeddings = c.model.to_ascii_lowercase().contains("embed");
+                for embed in [prefer_embeddings, !prefer_embeddings] {
+                    if anth && embed {
+                        continue;
+                    }
+                    let method = if embed {
+                        "embeddings"
+                    } else if anth {
+                        "messages"
+                    } else {
+                        "chat/completions"
+                    };
+                    let body = if embed {
+                        json!({"model":c.model,"input":"OK"})
+                    } else {
+                        codec::dialect(
+                            json!({"max_tokens":1,"messages":[{"role":"user","content":"OK"}]}),
+                            &c.url,
+                            &c.model,
+                            anth,
+                        )?
+                    };
+                    let res = c
+                        .request(http, method)?
+                        .json(&body)
+                        .timeout(Duration::from_secs(12))
+                        .send()
+                        .await?;
+                    if !anth && matches!(res.status().as_u16(), 400 | 404 | 405 | 422 | 501) {
+                        continue;
+                    }
+                    ensure!(res.status().is_success(), "unknown model");
+                    let reply = read(res).await?;
+                    ensure!(
+                        reply["error"].is_null()
+                            && if embed {
+                                reply["data"][0]["embedding"]
+                                    .as_array()
+                                    .is_some_and(|a| !a.is_empty())
+                            } else if anth {
+                                reply["content"].is_array()
+                            } else {
+                                reply["choices"][0]["message"].is_object()
+                            },
+                        "bad model response"
+                    );
+                    c.models.push(c.model.clone());
+                    break;
+                }
+                ensure!(c.models.contains(&c.model), "unknown model");
+            }
         }
     }
     Ok(())
@@ -182,12 +237,23 @@ fn accounting(usage: &V) -> V {
     }
     result
 }
-fn pump(mut r: Response, stream: bool, anth: bool, embedding: bool, stats: Stats) -> Pump {
+#[derive(Clone, Copy, PartialEq)]
+pub enum Protocol {
+    Chat,
+    Messages,
+    Responses,
+    Embeddings,
+}
+fn pump(mut r: Response, stream: bool, anth: bool, protocol: Protocol, stats: Stats) -> Pump {
     Box::pin(async_stream::try_stream! {
+        let native=anth&&protocol==Protocol::Messages;
         let mut codec=Codec::default();
         if !stream {
             let v=read(r).await?;
-            let result=if embedding {
+            let result=if native {
+                v["content"].as_array().context("missing content")?;
+                codec.usage=v["usage"].clone();v
+            }else if protocol==Protocol::Embeddings {
                 v["data"].as_array().context("bad embedding")?;
                 codec.usage=v["usage"].clone();
                 v
@@ -202,14 +268,22 @@ fn pump(mut r: Response, stream: bool, anth: bool, embedding: bool, stats: Stats
             let mut lines=Lines::default();
             let mut prelude=String::new();
             let mut started=false;
-            while let Some(chunk)=r.chunk().await? {
+            while let Some(chunk)=tokio::time::timeout(Duration::from_secs(30),r.chunk()).await?? {
                 for line in lines.feed(&chunk)? {
-                    if let Some(frame)=codec.sse(&line,anth)? {
+                    if let Some(mut frame)=codec.sse(&line,anth)? {
                         if let Ok(mut m)=stats.lock(){m.usage=accounting(&codec.usage);}
                         if !started {
                             let v:V=serde_json::from_str(frame.trim_start_matches("data: ").trim())?;
                             let delta=&v["choices"][0]["delta"];
                             started=["content","reasoning_content","refusal"].iter().any(|k|delta[*k].as_str().is_some_and(|x|!x.is_empty())) || delta["tool_calls"].is_array() || delta["function_call"].is_object() || !v["choices"][0]["finish_reason"].is_null();
+                        }
+                        if native {
+                            let payload=line.strip_prefix("data:").context("event")?.trim();
+                            let original:V=serde_json::from_str(payload)?;
+                            let kind=original["type"].as_str().filter(|t|t.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'_')).context("invalid event")?;
+                            frame=format!("event: {kind}\ndata: {payload}\n\n");
+                        }
+                        if !prelude.is_empty()||!started {
                             prelude.push_str(&frame);
                             if prelude.len()>codec::FRAME {Err(anyhow::anyhow!("prelude too large"))?;}
                             if !started {continue;}
@@ -238,10 +312,11 @@ impl Pool {
         http: &Client,
         channels: Vec<Channel>,
         body: V,
-        embedding: bool,
+        protocol: Protocol,
         stats: Stats,
     ) -> Result<Pump, u16> {
         let start = Instant::now();
+        let embedding = protocol == Protocol::Embeddings;
         let mut last = 503;
         for c in channels {
             let t = Instant::now();
@@ -256,9 +331,25 @@ impl Pool {
             if anth && embedding {
                 continue;
             }
-            let payload =
-                codec::dialect(body.clone(), &c.url, &c.model, anth).map_err(|_| 400u16)?;
-            let stream = payload["stream"] == true && !embedding;
+            let native = anth && protocol == Protocol::Messages;
+            let stream = body["stream"] == true && !embedding;
+            let translate = matches!(protocol, Protocol::Messages | Protocol::Responses) && !native;
+            let payload = if native {
+                let mut request = body.clone();
+                request["model"] = json!(c.model);
+                request
+            } else {
+                let chat = if translate {
+                    crate::wire::request(&body, protocol == Protocol::Messages)
+                        .map_err(|_| 400u16)?
+                } else {
+                    body.clone()
+                };
+                codec::dialect(chat, &c.url, &c.model, anth).map_err(|_| 400u16)?
+            };
+            if payload.to_string().len() > TOTAL {
+                return Err(413);
+            }
             let method = if embedding {
                 "embeddings"
             } else if anth {
@@ -270,7 +361,17 @@ impl Pool {
             let mut ready = None;
             last = match req.send().await {
                 Ok(r) if r.status().is_success() => {
-                    let mut p = pump(r, stream, anth, embedding, stats.clone());
+                    let mut p = pump(r, stream, anth, protocol, stats.clone());
+                    if translate {
+                        let mut output = crate::output::Output::new(
+                            protocol == Protocol::Messages,
+                            crate::room::field(&body, "model").to_owned(),
+                        )
+                        .map_err(|_| 500u16)?;
+                        p = p
+                            .map(move |frame| frame.and_then(|s| output.convert(s, stream)))
+                            .boxed();
+                    }
                     match p.next().await {
                         Some(Ok(first)) => {
                             ready = Some(
@@ -351,7 +452,7 @@ mod tests {
                 &client()?,
                 vec![c],
                 json!({"stream":true}),
-                false,
+                Protocol::Chat,
                 Stats::default(),
             )
             .await
@@ -409,7 +510,7 @@ mod tests {
                     &client().unwrap(),
                     chain,
                     json!({"stream":true}),
-                    false,
+                    Protocol::Chat,
                     Stats::default(),
                 )
                 .await;
@@ -422,7 +523,7 @@ mod tests {
                 &client().unwrap(),
                 channels.to_vec(),
                 json!({"stream":true}),
-                false,
+                Protocol::Chat,
                 stats.clone(),
             )
             .await

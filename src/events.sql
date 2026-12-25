@@ -40,3 +40,4 @@ INSERT INTO events(thread,at,meta)
     SELECT NULL,started,json_object('kind','billing','request',id,'owner',keyid,'details',json(details))
     FROM ledger WHERE NOT EXISTS(SELECT 1 FROM events WHERE meta->>'kind'='billing');
 COMMIT;
+CREATE TABLE IF NOT EXISTS worktrees(thread TEXT PRIMARY KEY, root TEXT NOT NULL, base TEXT NOT NULL);

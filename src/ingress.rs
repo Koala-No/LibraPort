@@ -69,16 +69,29 @@ async fn gateway(
         return Err(Code::BAD_REQUEST);
     }
     let mut ticket =
-        h.db.reserve(bearer(&headers), &body)
-            .map_err(|e| match e.to_string().as_str() {
-                "model denied" => Code::FORBIDDEN,
-                "rate or budget" => Code::TOO_MANY_REQUESTS,
-                _ => Code::UNAUTHORIZED,
-            })?;
+        h.db.reserve(
+            headers
+                .get("x-api-key")
+                .and_then(|s| s.to_str().ok())
+                .unwrap_or_else(|| bearer(&headers)),
+            &body,
+        )
+        .map_err(|e| match e.to_string().as_str() {
+            "model denied" => Code::FORBIDDEN,
+            "rate or budget" => Code::TOO_MANY_REQUESTS,
+            _ => Code::UNAUTHORIZED,
+        })?;
     let mut all = h.db.channels().map_err(|_| Code::INTERNAL_SERVER_ERROR)?;
     all.retain(Channel::api);
+    let aliases=h.db.rows("SELECT json_object('name',substr(role,7),'chain',json(chain)) FROM bindings WHERE role LIKE 'alias:%'").map_err(|_| Code::INTERNAL_SERVER_ERROR)?;
     if uri.path() == "/v1/models" {
         let mut names = vec!["libraport/judge".to_owned(), "libraport/auto".into()];
+        names.extend(
+            ROLES
+                .iter()
+                .map(|r| format!("libraport/{}", r.to_lowercase())),
+        );
+        names.extend(aliases.iter().map(|a| field(a, "name").to_owned()));
         for c in all {
             names.extend(c.models);
         }
@@ -93,7 +106,24 @@ async fn gateway(
     }
     let model = body["model"].as_str().ok_or(Code::BAD_REQUEST)?;
     let channels = match model {
-        "libraport/judge" => h.db.chain("Judge").map_err(|_| Code::SERVICE_UNAVAILABLE)?,
+        name if aliases.iter().any(|a| a["name"] == name) => {
+            h.db.chain(&format!("alias:{name}"))
+                .map_err(|_| Code::SERVICE_UNAVAILABLE)?
+        }
+        name if ROLES
+            .iter()
+            .any(|r| name == format!("libraport/{}", r.to_lowercase())) =>
+        {
+            let role = ROLES
+                .iter()
+                .find(|r| name.ends_with(&r.to_lowercase()))
+                .ok_or(Code::BAD_REQUEST)?;
+            h.db.chain(role)
+                .map_err(|_| Code::SERVICE_UNAVAILABLE)?
+                .into_iter()
+                .filter(Channel::api)
+                .collect()
+        }
         "libraport/auto" => all,
         _ => all
             .into_iter()
@@ -107,9 +137,15 @@ async fn gateway(
     let embedding = uri.path().ends_with("embeddings");
     let stream = !embedding && body["stream"] == true;
     ticket.input_bytes = body.to_string().len();
+    let protocol = match uri.path() {
+        "/v1/messages" => transport::Protocol::Messages,
+        "/v1/responses" => transport::Protocol::Responses,
+        "/v1/embeddings" => transport::Protocol::Embeddings,
+        _ => transport::Protocol::Chat,
+    };
     let mut upstream = h
         .pool
-        .start(&h.http, channels, body, embedding, ticket.stats.clone())
+        .start(&h.http, channels, body, protocol, ticket.stats.clone())
         .await
         .map_err(|s| Code::from_u16(s).unwrap_or(Code::BAD_GATEWAY))?;
     let data = async_stream::stream! {
@@ -134,9 +170,9 @@ async fn gateway(
             (
                 "content-type",
                 if stream {
-                    "text/event-stream"
+                    "text/event-stream; charset=utf-8"
                 } else {
-                    "application/json"
+                    "application/json; charset=utf-8"
                 },
             ),
             ("cache-control", "no-store"),
@@ -190,7 +226,9 @@ async fn operation(h: &Hub, op: &str, v: V) -> Result<V> {
     match op {
         "state"=>return Ok(json!({
             "channels":db.rows("SELECT config FROM channels ORDER BY rowid")?,
-            "roles":db.rows("SELECT json_object('role',role,'chain',json(chain)) FROM bindings")?,
+            "roles":db.rows("SELECT json_object('role',role,'chain',json(chain)) FROM bindings WHERE role NOT LIKE 'alias:%'")?,
+            "aliases":db.rows("SELECT json_object('name',substr(role,7),'chain',json(chain)) FROM bindings WHERE role LIKE 'alias:%'")?,
+            "samples":db.rows("SELECT json_object('id',rowid,'keyid',keyid,'expires',expires,'ttl',expires-unixepoch(),'prompt',substr(prompt,1,16384),'truncated',length(prompt)>16384) FROM samples WHERE expires>unixepoch() ORDER BY rowid DESC LIMIT 50")?,
             "keys":db.rows("SELECT json_object('id',id,'remaining',remaining,'expires',expires,'consumer',coalesce(consumer,'local'),'models',json(coalesce(models,'[]')),'rpm',rpm,'daily',daily) FROM keys LEFT JOIN policies ON keyid=id")?,
             "cooldowns":h.pool.cooldowns(),"threads":h.list()?,"leases":leases(h)?,
             "ledger":db.rows("SELECT json_set(details,'$.started',started) FROM billing ORDER BY seq DESC LIMIT 50")?,
@@ -207,15 +245,19 @@ async fn operation(h: &Hub, op: &str, v: V) -> Result<V> {
             probe(h,&mut c).await?;
             db.save(&c)?;
         }
-        "bind"=>{
-            let role=field(&v,"role");
-            ensure!(ROLES.contains(&role),"role");
+        "unalias"=>db.tx(|tx|{tx.execute("DELETE FROM bindings WHERE role=?",[format!("alias:{id}")])?;Ok(())})?,
+        "bind"|"alias"=>{
+            let alias=format!("alias:{id}");
+            let role=if op=="alias" {
+                ensure!(!id.is_empty()&&id.len()<=120&&!id.starts_with("libraport/")&&id.bytes().all(|b|b.is_ascii_alphanumeric()||b"._-/".contains(&b)),"alias");
+                alias.as_str()
+            }else{let r=field(&v,"role");ensure!(ROLES.contains(&r),"role");r};
             let names:Vec<String>=serde_json::from_value(v["chain"].clone())?;
             ensure!(!names.is_empty()&&names.len()<=16,"chain");
             let mut all=db.channels()?;
             for name in &names{
                 let c=all.iter_mut().find(|c|c.name==*name).context("channel")?;
-                ensure!(role!="Judge"||c.api(),"Judge requires API");
+                ensure!((role!="Judge"&&op!="alias")||c.api(),"Judge requires API");
                 probe(h,c).await?;
             }
             db.tx(|tx|{
@@ -243,9 +285,10 @@ async fn operation(h: &Hub, op: &str, v: V) -> Result<V> {
             if seconds==0{tx.execute("DELETE FROM samples WHERE keyid=?",[id])?;}
             Ok(())
         })?,
+        "apply"|"discard"=>return crate::worktree::resolve(h.clone(),id.into(),op=="apply").await,
         "clear"=>{
             let mut rooms=h.rooms()?;
-            ensure!(rooms.get(id).is_none_or(|r|matches!(r.state.as_str(),"Done"|"NeedsHuman")),"running");
+            ensure!(rooms.get(id).is_none_or(|r|!r.isolated&&!r.resolving&&matches!(r.state.as_str(),"Done"|"NeedsHuman")),"running");
             db.tx(|tx|{tx.execute("INSERT INTO events(thread,at,meta) VALUES(?,unixepoch(),json_object('kind','cleared'))",[id])?;Ok(())})?;
             rooms.remove(id);
         }
@@ -303,12 +346,12 @@ fn rpc(h: &Hub, v: V) -> Result<V> {
             if let Ok(mut clients) = h.clients.lock() {
                 clients.insert(name.into(), Instant::now());
             }
-            json!({"protocolVersion":p["protocolVersion"].as_str().unwrap_or("2025-03-26"),"capabilities":{"tools":{}},"serverInfo":{"name":"libraport","version":"0.1.0"}})
+            json!({"protocolVersion":p["protocolVersion"].as_str().unwrap_or("2025-03-26"),"capabilities":{"tools":{}},"serverInfo":{"name":"libraport","version":"0.2.0"}})
         }
         "ping" => json!({}),
         "tools/list" => {
             json!({"tools":TOOLS.iter().map(|(name,desc)|json!({"name":name,"description":desc,"inputSchema":{"type":"object","properties":{"thread":{"type":"string"},"text":{"type":"string"},"workspace":{"type":"string"},
-                "seconds":{"type":"integer"},"max_hops":{"type":"integer"},"budget":{"type":"number"},
+                "isolate":{"type":"boolean"},"seconds":{"type":"integer"},"max_hops":{"type":"integer"},"budget":{"type":"number"},
                 "action":{"type":"string","enum":["post","claim","reply","pause","resume","transfer","stop"]},"writer":{"type":"string"},"client":{"type":"string"},"ticket":{"type":"string"}}}})).collect::<Vec<_>>()})
         }
         "tools/call" => {
@@ -382,6 +425,8 @@ async fn events(State(h): State<Hub>, headers: HeaderMap, uri: axum::http::Uri) 
 pub fn router(h: Hub) -> Router {
     Router::new()
         .route("/v1/chat/completions", post(completion))
+        .route("/v1/messages", post(completion))
+        .route("/v1/responses", post(completion))
         .route("/v1/embeddings", post(completion))
         .route("/v1/models", get(models))
         .route("/api/admin/{op}", post(admin))

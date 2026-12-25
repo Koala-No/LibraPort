@@ -467,3 +467,60 @@ async fn mock_tree_cancel() -> Result<()> {
     }
     Ok(())
 }
+
+// Git patches must retain whitespace, including the last byte before each LF.
+pub async fn git(dir: &Path, args: &[&str], input: &[u8]) -> Result<Vec<u8>> {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let mut cmd = Command::new(if cfg!(windows) { "git.exe" } else { "git" });
+        platform::prepare(&mut cmd);
+        for var in [
+            "LIBRAPORT_MASTER_KEY",
+            "LIBRAPORT_ADMIN_TOKEN",
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_INDEX_FILE",
+        ] {
+            cmd.env_remove(var);
+        }
+        let mut child = cmd
+            .args([
+                "-c",
+                "core.hooksPath=",
+                "-c",
+                "core.fsmonitor=false",
+                "--no-pager",
+            ])
+            .args(args)
+            .current_dir(dir)
+            .kill_on_drop(true)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let _job = platform::attach(&child)?;
+        let mut stdin = child.stdin.take().context("git stdin")?;
+        let mut stdout = child
+            .stdout
+            .take()
+            .context("git stdout")?
+            .take(crate::codec::TOTAL as u64 + 1);
+        let mut bytes = vec![];
+        let (status, _, _) = tokio::try_join!(
+            async { Ok::<_, anyhow::Error>(child.wait().await?) },
+            async move {
+                stdin.write_all(input).await?;
+                drop(stdin);
+                Ok(())
+            },
+            async {
+                let n = stdout.read_to_end(&mut bytes).await?;
+                ensure!(n <= crate::codec::TOTAL, "patch limit");
+                Ok(())
+            }
+        )?;
+        ensure!(status.success(), "git operation failed");
+        Ok(bytes)
+    })
+    .await?
+}

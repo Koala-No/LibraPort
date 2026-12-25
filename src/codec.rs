@@ -29,6 +29,56 @@ impl Lines {
         self.buf.is_empty()
     }
 }
+pub async fn rpc_frame(
+    reader: &mut (impl tokio::io::AsyncBufRead + Unpin),
+) -> Result<Option<(String, bool)>> {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt};
+    let mut remaining = FRAME;
+    let mut length = None;
+    loop {
+        let mut line = String::new();
+        let n = (&mut *reader)
+            .take(remaining as u64 + 1)
+            .read_line(&mut line)
+            .await?;
+        ensure!(n <= remaining, "RPC frame limit");
+        remaining -= n;
+        if n == 0 {
+            ensure!(length.is_none(), "truncated headers");
+            return Ok(None);
+        }
+        let text = line.trim().trim_start_matches('\u{feff}').trim();
+        if text.is_empty() {
+            if let Some(size) = length {
+                let mut body = vec![0; size];
+                reader.read_exact(&mut body).await?;
+                return Ok(Some((
+                    String::from_utf8(body)?
+                        .trim_start_matches('\u{feff}')
+                        .to_owned(),
+                    true,
+                )));
+            }
+            continue;
+        }
+        if let Some((name, value)) = text.split_once(':') {
+            if name.eq_ignore_ascii_case("Content-Length") {
+                let size = value.trim().parse::<usize>()?;
+                ensure!(
+                    length.is_none() && (1..=FRAME).contains(&size),
+                    "invalid length"
+                );
+                length = Some(size);
+                continue;
+            }
+            if name.eq_ignore_ascii_case("Content-Type") {
+                continue;
+            }
+        }
+        ensure!(length.is_none(), "invalid header");
+        return Ok(Some((text.to_owned(), false)));
+    }
+}
 pub fn dialect(mut v: V, url: &str, model: &str, anthropic: bool) -> Result<V> {
     let obj = v
         .as_object_mut()
@@ -68,26 +118,13 @@ pub fn dialect(mut v: V, url: &str, model: &str, anthropic: bool) -> Result<V> {
         }
     }
     if anthropic {
-        let mut messages = vec![];
-        let mut system = vec![];
-        for m in v["messages"]
-            .as_array()
-            .ok_or_else(|| anyhow::anyhow!("messages required"))?
-        {
-            if m["role"] == "system" {
-                system.push(m["content"].as_str().unwrap_or_default());
-            } else {
-                messages.push(m);
-            }
-        }
-        return Ok(
-            json!({"model":model,"messages":messages,"system":system.join("\n"),"max_tokens":v["max_tokens"].as_u64().unwrap_or(4096),"stream":v["stream"]==true}),
-        );
+        return crate::wire::anthropic(&v);
     }
     Ok(v)
 }
 #[derive(Default)]
 pub struct Codec {
+    tools: usize,
     pending: String,
     thinking: bool,
     pub usage: V,
@@ -153,13 +190,7 @@ impl Codec {
         }
         let key = if stream { "delta" } else { "message" };
         if anth {
-            let text = if stream {
-                &v["delta"]["text"]
-            } else {
-                &v["content"][0]["text"]
-            };
-            let end = v["type"] == "message_delta" || !stream;
-            v = json!({"object":if stream{"chat.completion.chunk"}else{"chat.completion"},"choices":[{"index":0,key:{"role":"assistant","content":text.as_str().unwrap_or_default(),"reasoning_content":v["delta"]["thinking"]},"finish_reason":if end{Some("stop")}else{None}}],"usage":{"prompt_tokens":self.usage["input_tokens"],"completion_tokens":self.usage["output_tokens"]}});
+            v = crate::wire::chat(&v, stream, &self.usage, &mut self.tools)?;
         }
         let end = !stream || !v["choices"][0]["finish_reason"].is_null();
         if let Some(msg) = v

@@ -1,10 +1,15 @@
 mod codec;
+#[cfg(test)]
+mod gateway_tests;
 mod host;
 mod ingress;
 mod judge;
+mod output;
 mod room;
 mod transport;
 mod vault;
+mod wire;
+mod worktree;
 use anyhow::{Context, Result, ensure};
 use room::Hub;
 use serde_json::{Value as V, json};
@@ -15,19 +20,11 @@ use std::{
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tower_http::services::{ServeDir, ServeFile};
 async fn bridge(address: &str) -> Result<()> {
-    let mut input = tokio::io::stdin();
+    let mut input = tokio::io::BufReader::new(tokio::io::stdin());
     let mut output = tokio::io::stdout();
     let http = transport::client()?;
-    let mut buf = [0; 8192];
-    let mut lines = codec::Lines::default();
-    loop {
-        let n = input.read(&mut buf).await?;
-        if n == 0 {
-            ensure!(lines.complete(), "truncated input");
-            return Ok(());
-        }
-        for line in lines.feed(&buf[..n])? {
-            let mut response=match serde_json::from_str::<V>(&line){
+    while let Some((line, framed)) = codec::rpc_frame(&mut input).await? {
+        let mut response=match serde_json::from_str::<V>(&line){
                 Ok(v)=>{
                     let id=v["id"].clone();
                     let mut req=http.post(format!("http://{address}/mcp")).json(&v);
@@ -41,11 +38,18 @@ async fn bridge(address: &str) -> Result<()> {
                 }
                 Err(_)=>json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}})
             }.to_string();
+        ensure!(response.len() <= codec::TOTAL, "response limit");
+        if framed {
+            output
+                .write_all(format!("Content-Length: {}\r\n\r\n", response.len()).as_bytes())
+                .await?;
+        } else {
             response.push('\n');
-            output.write_all(response.as_bytes()).await?;
-            output.flush().await?;
         }
+        output.write_all(response.as_bytes()).await?;
+        output.flush().await?;
     }
+    Ok(())
 }
 async fn doctor(path: &Path, address: &str, as_json: bool) -> Result<()> {
     let db = if path.exists() {
@@ -116,7 +120,7 @@ async fn main() -> Result<()> {
         }
         Some("serve") => {}
         _ => {
-            println!("libraport 0.1.0\nserve | mcp | doctor [--json]");
+            println!("libraport 0.2.0\nserve | mcp | doctor [--json]");
             return Ok(());
         }
     }
@@ -129,8 +133,10 @@ async fn main() -> Result<()> {
         .open(dir.join("server.lock"))?;
     guard.try_lock()?;
     let db = vault::Vault::open(&path)?;
-    let h = Hub::new(db.clone())?;
+    let mut h = Hub::new(db.clone())?;
+    h.data = dir.canonicalize()?;
     h.recover()?;
+    worktree::recover(&h).await?;
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(Duration::from_secs(1)).await;
@@ -143,7 +149,7 @@ async fn main() -> Result<()> {
     let web = PathBuf::from(std::env::var_os("LIBRAPORT_WEB").unwrap_or_else(|| "web/dist".into()));
     let app = ingress::router(h)
         .fallback_service(ServeDir::new(&web).fallback(ServeFile::new(web.join("index.html"))));
-    println!("LibraPort · 枢衡 http://{address}");
+    println!("LibraPort · 枢衡 v0.2.0 http://{address}");
     tokio::select! {r=axum::serve(listener,app).into_future()=>r?,_=shutdown()=>{}}
     Ok(())
 }
