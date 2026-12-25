@@ -1,6 +1,6 @@
 <p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/brand/lockup-dark.svg"><img src="docs/assets/brand/lockup-light.svg" width="440" alt="LibraPort · 枢衡"></picture></p>
 
-# LibraPort · 枢衡 v0.3.0
+# LibraPort · 枢衡 v0.4.0
 
 枢衡把多家模型、本机 CLI 和 MCP 客户端接到同一个作战室。知隅可以通过一个本地地址调用模型，在枢衡里切换上游和查看用量。
 
@@ -32,21 +32,28 @@ flowchart LR
     DB --> Metrics[账本与 Prometheus]
 ```
 
-每组 500 次本地回环请求，单位为毫秒。附加延迟为网关与直连的同分位数之差。
+v0.3.0 → v0.4.0，WSL2 Release 回环，每组 500 次。附加延迟取网关与直连同分位数之差。
 
-|并发|JSON 附加 P50|JSON 附加 P95|SSE 附加 P50|SSE 附加 P95|
-|---:|---:|---:|---:|---:|
-|1|11.110|15.755|51.569|55.472|
-|20|131.270|448.170|167.613|1374.354|
-|100|674.877|2322.274|562.598|2339.055|
+|协议|并发|附加 P50 (ms)|附加 P95 (ms)|附加 P99 (ms)|倍率 P50 / P95 / P99|
+|---|---:|---:|---:|---:|---:|
+|JSON|1|11.110 → 0.239|15.755 → 0.246|25.266 → 0.274|46.5× / 64.0× / 92.2×|
+|JSON|20|131.270 → 0.944|448.170 → 2.855|704.317 → 5.502|139.1× / 157.0× / 128.0×|
+|JSON|100|674.877 → 2.053|2322.274 → 3.904|3280.730 → 4.399|328.7× / 594.8× / 745.8×|
+|SSE|1|51.569 → 0.210|55.472 → 0.083|70.998 → -2.647|245.6× / 668.3× / 波动|
+|SSE|20|167.613 → 0.802|1374.354 → 5.584|4082.187 → 6.644|209.0× / 246.1× / 614.4×|
+|SSE|100|562.598 → 2.068|2339.055 → 1.077|3153.562 → 1.522|272.0× / 2171.8× / 2072.0×|
 
-100 条流测试中采样峰值 RSS 为 47240 KiB。取消后 5.437 ms 内上游释放 100/100 条连接。高并发尾延迟达到秒级。[基准环境与复现](docs/benchmark.md) · [架构决策](docs/adr/) · [实测范围与现场验收表](docs/evaluation.md)
+单并发 SSE 的直连 P99 高于代理，负差值来自独立采样波动。100 条流全部取消后，模拟上游在 5.129 ms 内回收 100/100，服务 RSS 采样峰值 30616 KiB。[基准与复现](docs/benchmark.md) · [缓存、批量提交和 TCP_NODELAY](docs/adr/0005-hot-path-cache-microbatch-and-tcp-nodelay.md) · [实测范围](docs/evaluation.md)
+
+在「连接 → 模型别名」为 `libraport/auto` 和各别名独立选择配置顺序、首字最快或单价最低。首字按 EWMA 升序，未测通道按原顺序排在已测之后。单价按输入与输出之和升序，同价比较首字耗时。冷却期跳过，到期只允许一个半开探针。
 
 通过响应头 `x-libraport-request-id` 在「请求账本」筛选最近 50 条记录，也可按消费方、通道或状态码查询。通道页显示首 Token 时延 EWMA 和熔断状态。四项单价分别对应普通输入、普通输出、缓存读取和推理，每百万 Token 以美元计价。旧通道沿用原单价。`GET /metrics` 提供 Prometheus 文本指标，启用管理员令牌时需携带 Bearer 令牌。
 
 ## 下载与许可
 
-v0.3.0 请使用下方源码构建步骤。[下载历史版本 v0.1.0](https://github.com/Koala-No/LibraPort/releases/tag/v0.1.0)。解压后进入包根目录。Windows x64 双击 `start.cmd`，Linux x86-64 运行 `./libraport serve`。Linux 包在 Ubuntu 26.04 构建，依赖 OpenSSL 3。打开 <http://127.0.0.1:8787/>。
+v0.4.0 可按下方步骤从源码构建。推送版本标签后，[发布工作流](.github/workflows/release.yml)生成 Windows x64 ZIP、Linux x64 tar.gz 和 SHA256SUMS.txt。构建前端后执行 `cargo build --release --locked --bin libraport`，单独复制生成的可执行文件即可启动。设置 `LIBRAPORT_WEB` 可指定外部控制台目录，编译时缺少前端产物则默认读取工作目录的 `web/dist`。
+
+[下载历史版本 v0.1.0](https://github.com/Koala-No/LibraPort/releases/tag/v0.1.0)。解压后进入包根目录。Windows x64 双击 `start.cmd`，Linux x86-64 运行 `./libraport serve`。Linux 包在 Ubuntu 26.04 构建，依赖 OpenSSL 3。打开 <http://127.0.0.1:8787/>。
 
 本项目采用 [MIT-FC 1.0](LICENSE) 源码可用许可证。第 2 条限制 Anthropic 及相关主体的使用和转授权。再分发时请保留版权声明和许可条款。
 
@@ -58,7 +65,7 @@ Windows 双击项目根目录的 `start.cmd`，或在 PowerShell 运行以下命
 .\start.cmd
 ```
 
-脚本优先使用已有产物。首次从源码构建或更新代码后，需要稳定版 Rust、C/C++ 编译工具、Node.js 24 和 pnpm 12。在项目根目录执行以下命令。
+脚本优先使用已有产物。首次从源码构建或更新代码后，需要稳定版 Rust、C/C++ 编译工具、Node.js 22+ 和 pnpm 10.28.2。在项目根目录执行以下命令。
 
 ```sh
 pnpm --dir web install --frozen-lockfile
@@ -72,7 +79,7 @@ cargo run --locked -- serve
 
 ### Docker
 
-在根目录运行 `docker build -t libraport:0.3.0 .`。Linux 可用 `docker run --rm --network host -v libraport-data:/data libraport:0.3.0`。服务只监听回环地址。容器内的工作区需另行挂载并允许 UID 10001 写入。
+在根目录运行 `docker build -t libraport:0.4.0 .`。Linux 可用 `docker run --rm --network host -v libraport-data:/data libraport:0.4.0`。服务只监听回环地址。容器内的工作区需另行挂载并允许 UID 10001 写入。
 
 ## 配置席位
 
@@ -155,7 +162,7 @@ args = ["mcp"]
 
 会话正文仅在进程内保留，SQLite WAL 按序追加阶段、发言类型、交接、工单、写锁和计费事件。启动回放全部会话元数据，保留每个会话最近 256 条非流式记录供查看。进程中断时，重启释放旧租约并追加中断和 `NeedsHuman` 事件。清空会话追加墓碑，审计元数据保留。
 
-虚拟密钥允许列表匹配请求中的模型 ID 或路由别名，留空允许全部。RPM 使用滚动 60 秒，日预算按 UTC 自然日结算，0 表示不限。同一密钥可并发调用。事务内检查已结算费用和在途预留，剩余额度不足时返回 429。请求结束后按实际用量结算并释放预留。估算偏低时最终费用可能超过预算。按通道每百万 Token 的美元价格计费，缺少 usage 时网关按请求与响应每四字节一个 Token 估算，含流式协议开销。
+虚拟密钥允许列表匹配请求中的模型 ID 或路由别名，留空允许全部。RPM 使用滚动 60 秒，日预算按 UTC 自然日结算，0 表示不限。同一密钥可并发调用。内存锁内检查已结算费用和在途预留，剩余额度不足时返回 429。请求结束后按实际用量结算并释放预留。估算偏低时最终费用可能超过预算。账本每 25 ms 或 64 项批量提交，正常退出会排空队列。强杀进程可能丢失未提交的次数与费用。按通道每百万 Token 的美元价格计费，缺少 usage 时网关按请求与响应每四字节一个 Token 估算，含流式协议开销。
 
 按密钥开启「采样请求正文 5 分钟」后，展开「虚拟密钥」里的「有效采样」查看正文和剩余秒数，最近 50 条各显示前 16384 个字符。样本暂存于 SQLite 的 `samples` 表，服务运行期间自动清理，到期后重新启动也会清理。「吊销」「删除」「清空会话」显示影响范围，15 秒内可以撤销。
 
@@ -165,11 +172,11 @@ args = ["mcp"]
 
 使用已有构建，在项目根目录打开 PowerShell。下列联调使用临时目录和本地 Chaos 上游。先确认 18787 和 18789 端口空闲。
 
-1. 第一分钟核对版本与v0.3.0 定向检查。
+1. 第一分钟核对版本与 v0.4.0 定向检查。
 
 ```powershell
 .\target\debug\libraport.exe
-cargo test --locked v03_
+cargo test --locked v04_
 $env:LIBRAPORT_DATA_DIR = Join-Path $env:TEMP ([guid]::NewGuid().ToString())
 $env:LIBRAPORT_BIND = '127.0.0.1:18787'
 .\target\debug\libraport.exe doctor --json

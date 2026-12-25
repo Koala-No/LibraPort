@@ -1,5 +1,6 @@
 //! Release-only loopback harness. The mock and clients stay outside the measured service.
 use anyhow::{Context, Result, ensure};
+use axum::serve::ListenerExt;
 use axum::{
     Json, Router,
     body::Body,
@@ -66,7 +67,15 @@ async fn mock() -> Result<String> {
             }),
         );
     }
-    tokio::spawn(async move { axum::serve(listener, app).await });
+    tokio::spawn(async move {
+        axum::serve(
+            listener.tap_io(|s| {
+                let _ = s.set_nodelay(true);
+            }),
+            app,
+        )
+        .await
+    });
     Ok(format!("http://{addr}"))
 }
 async fn admin(client: &Client, url: &str, op: &str, data: Value) -> Result<Value> {
@@ -141,6 +150,7 @@ fn rss(pid: u32) -> Result<u64> {
 }
 async fn measure(base: &str, pid: u32) -> Result<()> {
     let client = Client::builder()
+        .tcp_nodelay(true)
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(30))

@@ -70,6 +70,24 @@ export function Switchboard({
     ["VeraFolio · 知隅", location.origin + "/v1\nlibraport/auto\nvk_lp_…"],
   ];
   const [panel, setPanel] = useState(0);
+  const [strategy, setStrategy] = useState("priority");
+  const policies = [
+    ["priority", t("配置顺序", "Priority")],
+    ["lowest_ttft", t("首字最快", "Lowest TTFT")],
+    ["lowest_cost", t("单价最低", "Lowest cost")],
+  ];
+  function policy(value: string, change: (key: string) => void) {
+    return (
+      <Picker
+        label={t("路由策略", "Routing strategy")}
+        value={policies.find(([key]) => key === value)?.[1] ?? ""}
+        choices={policies.map(([, label]) => label)}
+        onChange={(label) =>
+          change(policies.find(([, text]) => text === label)?.[0] ?? "priority")
+        }
+      />
+    );
+  }
   const panels = [
     t("通道管理", "Providers"),
     t("席位绑定", "Seats"),
@@ -330,6 +348,18 @@ export function Switchboard({
         </button>
       </section>
       <section hidden={panel !== 2}>
+        <h2>libraport/auto</h2>
+        {policy(snap.auto_strategy, (value) =>
+          api("alias", { id: "libraport/auto", strategy: value })
+            .then(refresh)
+            .catch(fail),
+        )}
+        <p>
+          {t(
+            "首字耗时按近期表现加权，单价按输入与输出之和比较。",
+            "TTFT uses a moving average. Price combines input and output rates.",
+          )}
+        </p>
         <h2>{t("模型别名", "Model aliases")}</h2>
         {snap.aliases.map((a) => (
           <div className="row" key={a.name}>
@@ -337,9 +367,11 @@ export function Switchboard({
               onClick={() => {
                 nameAlias(a.name);
                 setChain(a.chain);
+                setStrategy(a.strategy);
               }}
             >
-              {a.name} · {a.chain.join(" → ")}
+              {a.name} · {a.chain.join(" → ")} ·{" "}
+              {policies.find(([key]) => key === a.strategy)?.[1]}
             </button>
             <button
               onClick={() =>
@@ -354,6 +386,7 @@ export function Switchboard({
             </button>
           </div>
         ))}
+        {policy(strategy, setStrategy)}
         <input
           value={alias}
           placeholder={t("别名，例如 team/coding", "Alias, e.g. team/coding")}
@@ -388,10 +421,11 @@ export function Switchboard({
         <button
           onClick={() => {
             if (!routeChain.length) return setup();
-            api("alias", { id: alias.trim(), chain: routeChain })
+            api("alias", { id: alias.trim(), chain: routeChain, strategy })
               .then(() => {
                 refresh();
                 nameAlias("");
+                setStrategy("priority");
                 setChain([]);
                 notify(t("别名已更新", "Alias saved"));
               })

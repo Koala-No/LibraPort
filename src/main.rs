@@ -12,7 +12,25 @@ mod vault;
 mod wire;
 mod worktree;
 use anyhow::{Context, Result, ensure};
+use axum::{response::IntoResponse, serve::ListenerExt};
 use room::Hub;
+static ASSETS: &[(&str, &str, &[u8])] = include!(concat!(env!("OUT_DIR"), "/assets.rs"));
+
+async fn embedded(uri: axum::http::Uri) -> axum::response::Response {
+    let path = uri.path();
+    let file = ASSETS.iter().find(|a| a.0 == path).or_else(|| {
+        if path.starts_with("/assets/") || path.starts_with("/brand/") {
+            return None;
+        }
+        ASSETS.iter().find(|a| a.0 == "/index.html")
+    });
+    match file {
+        Some((_, mime, bytes)) => {
+            ([(axum::http::header::CONTENT_TYPE, *mime)], *bytes).into_response()
+        }
+        None => axum::http::StatusCode::NOT_FOUND.into_response(),
+    }
+}
 use serde_json::{Value as V, json};
 use std::{
     path::{Path, PathBuf},
@@ -128,7 +146,7 @@ async fn main() -> Result<()> {
         }
         Some("serve") => {}
         _ => {
-            println!("libraport 0.3.0\nserve | mcp | doctor [--json]");
+            println!("libraport 0.4.0\nserve | mcp | doctor [--json]");
             return Ok(());
         }
     }
@@ -149,6 +167,7 @@ async fn main() -> Result<()> {
     })
     .await??;
     worktree::recover(&h).await?;
+    let ledger = db.clone();
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(Duration::from_secs(1)).await;
@@ -162,11 +181,28 @@ async fn main() -> Result<()> {
                 .await;
         }
     });
-    let web = PathBuf::from(std::env::var_os("LIBRAPORT_WEB").unwrap_or_else(|| "web/dist".into()));
-    let app = ingress::router(h)
-        .fallback_service(ServeDir::new(&web).fallback(ServeFile::new(web.join("index.html"))));
-    println!("LibraPort · 枢衡 v0.3.0 http://{address}");
-    tokio::select! {r=axum::serve(listener,app).into_future()=>r?,_=shutdown()=>{}}
+    let stopping = h.stopping.clone();
+    let app = ingress::router(h);
+    let web = std::env::var_os("LIBRAPORT_WEB").map(PathBuf::from);
+    let app = if let Some(path) =
+        web.or_else(|| ASSETS.is_empty().then(|| PathBuf::from("web/dist")))
+    {
+        app.fallback_service(ServeDir::new(&path).fallback(ServeFile::new(path.join("index.html"))))
+    } else {
+        app.fallback(axum::routing::get(embedded))
+    };
+    println!("LibraPort · 枢衡 v0.4.0 http://{address}");
+    let listener = listener.tap_io(|socket| {
+        let _ = socket.set_nodelay(true);
+    });
+    let served = axum::serve(listener, app)
+        .with_graceful_shutdown(async move {
+            shutdown().await;
+            stopping.send_replace(true);
+        })
+        .await;
+    ledger.run(vault::Vault::flush).await?;
+    served?;
     Ok(())
 }
 async fn shutdown() {

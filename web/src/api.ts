@@ -13,7 +13,8 @@ export type Channel = {
   reasoning_price?: number;
 };
 export type Snapshot = {
-  aliases: { name: string; chain: string[] }[];
+  auto_strategy: string;
+  aliases: { name: string; chain: string[]; strategy: string }[];
   samples: {
     id: number;
     keyid: string;
@@ -80,6 +81,7 @@ export const empty: Snapshot = {
   threads: [],
   leases: [],
   ledger: [],
+  auto_strategy: "priority",
   aliases: [],
   samples: [],
   binary: "",

@@ -37,6 +37,7 @@ pub struct Room {
 pub struct Hub {
     pub data: PathBuf,
     pub db: Vault,
+    pub stopping: tokio::sync::watch::Sender<bool>,
     pub changed: tokio::sync::broadcast::Sender<String>,
     pub http: reqwest::Client,
     pub pool: Pool,
@@ -53,6 +54,7 @@ impl Hub {
             data: std::env::current_dir()?.join(".libraport"),
             db,
             http: crate::transport::client()?,
+            stopping: tokio::sync::watch::channel(false).0,
             changed: tokio::sync::broadcast::channel(256).0,
             pool: Pool::default(),
             active: Default::default(),
@@ -784,7 +786,7 @@ impl Room {
 impl Hub {
     pub fn recover(&self) -> Result<()> {
         let mut rooms = self.rooms()?;
-        self.db.tx(|db|{
+        self.db.change(|db|{
             db.execute_batch("INSERT OR REPLACE INTO ledger SELECT id,keyid,started,details FROM billing WHERE id NOT IN (SELECT id FROM ledger); DELETE FROM leases; DELETE FROM samples WHERE expires<=unixepoch(); UPDATE ledger SET details=json_set(json_remove(details,'$.reserved'),'$.status',499) WHERE details='{}' OR json_type(details,'$.reserved') IS NOT NULL;")?;
             let mut stmt=db.prepare("SELECT thread,meta FROM events WHERE thread IS NOT NULL ORDER BY seq")?;
             let mut rows=stmt.query([])?;

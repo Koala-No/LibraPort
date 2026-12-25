@@ -12,7 +12,7 @@ jobs:
       - uses: actions/checkout@v4
       - run: cargo check --locked
       - if: runner.os != 'macOS'
-        run: cargo test --locked v03_
+        run: cargo test --locked v04_
       - if: runner.os != 'macOS'
         uses: actions/setup-node@v4
         with:
